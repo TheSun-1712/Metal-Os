@@ -1,0 +1,19 @@
+# Python & Virtual Environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Generated Runtime Station Caches, Logs & Inspection Runs
+stations/
+
+# Generated Synthetic CAD Variants & Test Fixtures (re-generate via generate_cad_variants.py)
+test_fixtures/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,287 @@
+{
+  "part": {
+    "source_file": "Sample.stp",
+    "vertices": 175490,
+    "faces": 328622,
+    "raw_bounds_mm": [
+      [
+        1603.3895015716553,
+        -595.4995155334473,
+        1075.9118795394897
+      ],
+      [
+        1621.635913848877,
+        -543.738842010498,
+        1229.428768157959
+      ]
+    ],
+    "raw_extents_mm": [
+      18.246,
+      51.761,
+      153.517
+    ],
+    "normalized_extents_mm": [
+      157.129,
+      48.805,
+      10.636
+    ]
+  },
+  "views": {
+    "top (+Z)": {
+      "width_mm": 157.129,
+      "height_mm": 48.805,
+      "image_size_px": [
+        1732,
+        649
+      ],
+      "px_per_mm": 10.0,
+      "outer_contours": [
+        {
+          "center_mm": [
+            86.55,
+            29.7
+          ],
+          "bbox_mm": [
+            157.2,
+            48.9
+          ],
+          "area_mm2": 5805.07,
+          "equiv_diameter_mm": 85.972,
+          "circularity": 0.44
+        }
+      ],
+      "through_holes": [
+        {
+          "center_mm": [
+            116.5,
+            44.15
+          ],
+          "bbox_mm": [
+            11.9,
+            8.1
+          ],
+          "area_mm2": 72.81,
+          "equiv_diameter_mm": 9.628,
+          "circularity": 0.821
+        },
+        {
+          "center_mm": [
+            27.074,
+            41.451
+          ],
+          "bbox_mm": [
+            7.1,
+            7.0
+          ],
+          "area_mm2": 37.68,
+          "equiv_diameter_mm": 6.926,
+          "circularity": 0.895
+        },
+        {
+          "center_mm": [
+            46.865,
+            38.599
+          ],
+          "bbox_mm": [
+            7.1,
+            7.1
+          ],
+          "area_mm2": 37.675,
+          "equiv_diameter_mm": 6.926,
+          "circularity": 0.884
+        },
+        {
+          "center_mm": [
+            150.85,
+            37.4
+          ],
+          "bbox_mm": [
+            11.8,
+            8.1
+          ],
+          "area_mm2": 72.66,
+          "equiv_diameter_mm": 9.618,
+          "circularity": 0.823
+        }
+      ]
+    },
+    "bottom (-Z)": {
+      "width_mm": 157.129,
+      "height_mm": 48.805,
+      "image_size_px": [
+        1732,
+        649
+      ],
+      "px_per_mm": 10.0,
+      "outer_contours": [
+        {
+          "center_mm": [
+            86.55,
+            35.1
+          ],
+          "bbox_mm": [
+            157.2,
+            48.9
+          ],
+          "area_mm2": 5805.37,
+          "equiv_diameter_mm": 85.975,
+          "circularity": 0.44
+        }
+      ],
+      "through_holes": [
+        {
+          "center_mm": [
+            150.85,
+            27.4
+          ],
+          "bbox_mm": [
+            11.8,
+            8.1
+          ],
+          "area_mm2": 72.68,
+          "equiv_diameter_mm": 9.62,
+          "circularity": 0.823
+        },
+        {
+          "center_mm": [
+            46.867,
+            26.207
+          ],
+          "bbox_mm": [
+            7.1,
+            7.1
+          ],
+          "area_mm2": 37.735,
+          "equiv_diameter_mm": 6.932,
+          "circularity": 0.886
+        },
+        {
+          "center_mm": [
+            27.075,
+            23.354
+          ],
+          "bbox_mm": [
+            7.1,
+            7.0
+          ],
+          "area_mm2": 37.68,
+          "equiv_diameter_mm": 6.926,
+          "circularity": 0.895
+        },
+        {
+          "center_mm": [
+            116.5,
+            20.65
+          ],
+          "bbox_mm": [
+            11.9,
+            8.1
+          ],
+          "area_mm2": 72.795,
+          "equiv_diameter_mm": 9.627,
+          "circularity": 0.823
+        }
+      ]
+    },
+    "front (+Y)": {
+      "width_mm": 157.129,
+      "height_mm": 10.636,
+      "image_size_px": [
+        1732,
+        267
+      ],
+      "px_per_mm": 10.0,
+      "outer_contours": [
+        {
+          "center_mm": [
+            86.545,
+            12.9
+          ],
+          "bbox_mm": [
+            157.2,
+            10.7
+          ],
+          "area_mm2": 1479.015,
+          "equiv_diameter_mm": 43.395,
+          "circularity": 0.168
+        }
+      ],
+      "through_holes": []
+    },
+    "back (-Y)": {
+      "width_mm": 157.129,
+      "height_mm": 10.636,
+      "image_size_px": [
+        1732,
+        267
+      ],
+      "px_per_mm": 10.0,
+      "outer_contours": [
+        {
+          "center_mm": [
+            86.56,
+            13.0
+          ],
+          "bbox_mm": [
+            157.2,
+            10.7
+          ],
+          "area_mm2": 1479.14,
+          "equiv_diameter_mm": 43.397,
+          "circularity": 0.168
+        }
+      ],
+      "through_holes": []
+    },
+    "right (+X)": {
+      "width_mm": 48.805,
+      "height_mm": 10.636,
+      "image_size_px": [
+        649,
+        267
+      ],
+      "px_per_mm": 10.0,
+      "outer_contours": [
+        {
+          "center_mm": [
+            32.409,
+            12.2
+          ],
+          "bbox_mm": [
+            48.9,
+            10.7
+          ],
+          "area_mm2": 366.81,
+          "equiv_diameter_mm": 21.611,
+          "circularity": 0.351
+        }
+      ],
+      "through_holes": []
+    },
+    "left (-X)": {
+      "width_mm": 48.805,
+      "height_mm": 10.636,
+      "image_size_px": [
+        649,
+        267
+      ],
+      "px_per_mm": 10.0,
+      "outer_contours": [
+        {
+          "center_mm": [
+            32.394,
+            12.25
+          ],
+          "bbox_mm": [
+            48.9,
+            10.7
+          ],
+          "area_mm2": 366.85,
+          "equiv_diameter_mm": 21.612,
+          "circularity": 0.351
+        }
+      ],
+      "through_holes": []
+    }
+  }
+}

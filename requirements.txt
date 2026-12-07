@@ -1,0 +1,9 @@
+numpy>=1.24.0
+opencv-python>=4.8.0
+scipy>=1.11.0
+trimesh>=4.0.0
+networkx>=3.0
+cascadio>=0.1.0
+streamlit>=1.35.0
+Pillow>=10.0.0
+matplotlib>=3.8.0
