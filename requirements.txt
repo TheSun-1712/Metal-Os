@@ -5,5 +5,6 @@ trimesh>=4.0.0
 networkx>=3.0
 cascadio>=0.1.0
 streamlit>=1.35.0
+plotly>=5.18.0
 Pillow>=10.0.0
 matplotlib>=3.8.0

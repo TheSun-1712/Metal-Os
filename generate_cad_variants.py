@@ -32,6 +32,15 @@ def _deform_dent(mesh: trimesh.Trimesh, center_xy: tuple[float, float], radius: 
     return m
 
 
+def _deform_burr(mesh: trimesh.Trimesh, center_xy: tuple[float, float], radius: float = 6.0, height: float = 1.6) -> trimesh.Trimesh:
+    m = mesh.copy()
+    v = m.vertices
+    d2 = (v[:, 0] - center_xy[0]) ** 2 + (v[:, 1] - center_xy[1]) ** 2
+    disp = height * np.exp(-d2 / (2.0 * (radius * 0.45) ** 2))
+    v[:, 2] += disp
+    return m
+
+
 def _deform_scratch(mesh: trimesh.Trimesh, p0: tuple[float, float], p1: tuple[float, float], width: float = 1.1, depth: float = 1.4) -> trimesh.Trimesh:
     m = mesh.copy()
     v = m.vertices
@@ -188,6 +197,7 @@ def generate_all(cad_path: Path, out_dir: Path, px_per_mm: float = 10.0) -> dict
     dim_stretch.vertices[:, 1] *= 1.035  # +1.7 mm wider
 
     dent_mesh = _deform_dent(base_mesh, center_xy=(-10.0, -5.0), radius=8.0, depth=2.6)
+    burr_mesh = _deform_burr(base_mesh, center_xy=(18.0, 6.0), radius=6.0, height=1.6)
     scratch_mesh = _deform_scratch(base_mesh, p0=(-25.0, -8.0), p1=(15.0, 4.0), width=1.1, depth=1.6)
     bent_mesh = _deform_bent_end(base_mesh, x_start=32.0, bend_z=5.0)
 
@@ -198,6 +208,7 @@ def generate_all(cad_path: Path, out_dir: Path, px_per_mm: float = 10.0) -> dict
         ("defect_missing_hole", base_mesh, "missing_hole", "Missing circular hole (broken punch)"),
         ("defect_oversized_hole", base_mesh, "oversized_hole", "Oversized circular hole (+2.4mm dia)"),
         ("defect_dent_3d", dent_mesh, "dent", "3D surface dent depression"),
+        ("defect_burr_3d", burr_mesh, "burr", "3D raised material burr / flash"),
         ("defect_scratch_3d", scratch_mesh, "scratch", "3D surface scratch groove"),
         ("defect_bent_flange", bent_mesh, "bent", "3D bent/misaligned flange end"),
     ]

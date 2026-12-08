@@ -789,5 +789,129 @@ class TestMetalOS(unittest.TestCase):
             self.assertTrue((st_dir / "qc_log.csv").is_file())
 
 
+class TestTrack3DMetrology(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        from geometry_3d import load_3d_model
+
+        cls.step_path = REPO_ROOT / "Sample.stp"
+        cls.spec_path = CAD_DIR / "spec.json"
+        cls.spec = json.loads(cls.spec_path.read_text(encoding="utf-8"))
+        cls.ref_geo = load_3d_model(cls.step_path, num_samples=25000, normalize_obb=True)
+
+    def test_3d_step_ingestion_and_obb(self) -> None:
+        self.assertEqual(self.ref_geo.format, "step")
+        self.assertEqual(len(self.ref_geo.points), 25000)
+        dx, dy, dz = self.ref_geo.dimensions
+        self.assertAlmostEqual(dx, 157.1, delta=1.5)
+        self.assertAlmostEqual(dy, 48.8, delta=1.5)
+        self.assertAlmostEqual(dz, 10.6, delta=1.5)
+
+    def test_3d_golden_posed_pass_and_gdt(self) -> None:
+        import trimesh
+        from cad_multiview import load_and_normalize_cad
+        from geometry_3d import align_point_clouds, compute_signed_deviation, inspect_gdt_features, load_3d_model
+
+        mesh, _ = load_and_normalize_cad(self.step_path)
+        posed = mesh.copy()
+        T = trimesh.transformations.rotation_matrix(np.radians(23.0), [0.3, 0.7, 0.6])
+        T[:3, 3] = [45.0, -30.0, 18.0]
+        posed.apply_transform(T)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stl_p = Path(tmp) / "posed_golden.stl"
+            posed.export(str(stl_p))
+            test_geo = load_3d_model(stl_p, num_samples=25000, normalize_obb=True)
+
+        align_res = align_point_clouds(
+            test_geo.points,
+            self.ref_geo.points,
+            target_normals=self.ref_geo.point_normals,
+            source_normals=test_geo.point_normals,
+        )
+        metro = compute_signed_deviation(
+            align_res.aligned_points,
+            self.ref_geo.points,
+            self.ref_geo.point_normals,
+            align_res.aligned_normals,
+            tolerance=0.25,
+        )
+        gdt = inspect_gdt_features(
+            align_res.aligned_points,
+            align_res.aligned_normals,
+            ref_dimensions=self.ref_geo.dimensions,
+            spec=self.spec,
+            ref_points=self.ref_geo.points,
+            ref_normals=self.ref_geo.point_normals,
+        )
+        self.assertLess(metro.rmse, 0.08)
+        self.assertEqual(metro.verdict, "PASS")
+        self.assertEqual(gdt.overall_verdict, "PASS")
+        self.assertGreaterEqual(len(gdt.features), 5)
+
+    def test_3d_dent_burr_warp_and_station_log(self) -> None:
+        from cad_multiview import load_and_normalize_cad
+        from generate_cad_variants import _deform_bent_end, _deform_burr, _deform_dent
+        from geometry_3d import align_point_clouds, cluster_defect_sites, compute_signed_deviation, load_3d_model
+        from inspect_station import inspect_3d_part
+
+        base_mesh, _ = load_and_normalize_cad(self.step_path)
+        dent_m = _deform_dent(base_mesh, center_xy=(-10.0, -5.0), radius=8.0, depth=2.6)
+        burr_m = _deform_burr(base_mesh, center_xy=(18.0, 6.0), radius=6.0, height=1.6)
+        warp_m = _deform_bent_end(base_mesh, x_start=32.0, bend_z=5.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            st_dir = tmp_p / "station"
+            for label, mesh, expected_cluster in (
+                ("dent", dent_m, "DENT"),
+                ("burr", burr_m, "BURR"),
+                ("warp", warp_m, "WARPING"),
+            ):
+                stl_p = tmp_p / f"{label}.stl"
+                mesh.export(str(stl_p))
+                test_geo = load_3d_model(stl_p, num_samples=25000, normalize_obb=True)
+                align_res = align_point_clouds(
+                    test_geo.points,
+                    self.ref_geo.points,
+                    target_normals=self.ref_geo.point_normals,
+                    source_normals=test_geo.point_normals,
+                )
+                metro = compute_signed_deviation(
+                    align_res.aligned_points,
+                    self.ref_geo.points,
+                    self.ref_geo.point_normals,
+                    align_res.aligned_normals,
+                    tolerance=0.25,
+                )
+                clusters = cluster_defect_sites(
+                    align_res.aligned_points,
+                    metro.signed_deviations,
+                    tolerance=0.25,
+                    total_surface_area_mm2=self.ref_geo.surface_area_mm2,
+                    spec=self.spec,
+                )
+                self.assertEqual(metro.verdict, "FAIL", msg=f"{label} should FAIL")
+                self.assertGreater(len(clusters), 0, msg=f"{label} should produce clusters")
+                self.assertTrue(
+                    any(expected_cluster in c.defect_type for c in clusters),
+                    msg=f"Expected {expected_cluster} in {[c.defect_type for c in clusters]}",
+                )
+
+            rep = inspect_3d_part(
+                ref_path=self.step_path,
+                test_path=tmp_p / "dent.stl",
+                tolerance_mm=0.25,
+                num_samples=20000,
+                spec_path=self.spec_path,
+                station_dir=st_dir,
+                out_dir=tmp_p / "out_3d",
+                part_id="P3D-DENT",
+            )
+            self.assertEqual(rep["status"], "FAIL")
+            self.assertTrue((tmp_p / "out_3d" / "report_3d.json").is_file())
+            self.assertTrue((st_dir / "qc_log.csv").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

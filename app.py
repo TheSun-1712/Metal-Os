@@ -17,10 +17,11 @@ import streamlit as st
 
 from cad_multiview import _view_rotations, build_overview_grid, load_and_normalize_cad, render_orthographic_view
 from inspect_station import inspect_views, setup_station
+from ui_3d_inspector import render_3d_inspection_tab
 
 st.set_page_config(page_title="MetalOS — Automated Visual QC", layout="wide")
-st.title("MetalOS — Automated Visual Quality Inspection")
-st.caption("CAD-Guided 2D Dimensional Metrology (Track A) + Few-Shot Surface Defect Detection (Track B)")
+st.title("MetalOS — Automated Visual & 3D Quality Inspection")
+st.caption("Track A: 2D Dimensional Metrology | Track B: Few-Shot Surface QC | Track C: 3D CAD Explorer & Scan Metrology")
 
 STATION_DIR = Path("stations/active_station")
 DEFAULT_CAD_DIR = Path("output/sample_views")
@@ -127,7 +128,11 @@ with st.sidebar:
                 st.success("Loaded test fixtures!")
 
 
-tab_inspect, tab_log = st.tabs(["Inspect Part (Multi-View)", "QC Audit Log"])
+tab_inspect, tab_3d, tab_log = st.tabs([
+    "2D Multi-View Inspection (Track A + B)",
+    "3D CAD Explorer & Scan Metrology (Track C)",
+    "QC Audit Log",
+])
 
 with tab_inspect:
     station_ready = (STATION_DIR / "station_config.json").exists()
@@ -235,6 +240,14 @@ with tab_inspect:
                         st.dataframe(tb["defects"], use_container_width=True, hide_index=True)
                     else:
                         st.info("No surface defects detected.")
+
+with tab_3d:
+    render_3d_inspection_tab(
+        default_cad_path=Path("Sample.stp"),
+        cad_views_dir=DEFAULT_CAD_DIR,
+        fixtures_dir=FIXTURES_DIR,
+        station_dir=STATION_DIR,
+    )
 
 with tab_log:
     log_p = STATION_DIR / "qc_log.csv"

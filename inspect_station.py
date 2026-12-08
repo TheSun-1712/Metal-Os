@@ -23,6 +23,13 @@ import cv2
 import numpy as np
 
 from defect_check import DefectDetector, _load_image, _resolve_normal_images
+from geometry_3d import (
+    align_point_clouds,
+    cluster_defect_sites,
+    compute_signed_deviation,
+    inspect_gdt_features,
+    load_3d_model,
+)
 from metrology_check import calibrate_charuco, inspect_metrology
 
 
@@ -133,6 +140,7 @@ def _append_qc_log(log_path: Path, row: dict[str, Any]) -> None:
     fields = [
         "timestamp",
         "part_id",
+        "mode",
         "status",
         "views_checked",
         "track_a_status",
@@ -146,7 +154,7 @@ def _append_qc_log(log_path: Path, row: dict[str, Any]) -> None:
         writer = csv.DictWriter(f, fieldnames=fields)
         if write_header:
             writer.writeheader()
-        writer.writerow({k: row[k] for k in fields})
+        writer.writerow({k: row.get(k, "") for k in fields})
 
 
 def _max_dim_delta(metro_res: dict[str, Any]) -> float:
@@ -263,6 +271,7 @@ def inspect_views(
             {
                 "timestamp": ts,
                 "part_id": part_id,
+                "mode": "2D_MULTIVIEW",
                 "status": overall_status,
                 "views_checked": ";".join(view_reports.keys()),
                 "track_a_status": report["track_a_status"],
@@ -270,6 +279,135 @@ def inspect_views(
                 "max_dim_delta_mm": max_delta_overall,
                 "max_surface_score": report["max_surface_score"],
                 "total_defects": total_defects,
+            },
+        )
+    return report
+
+
+def inspect_3d_part(
+    ref_path: str | Path,
+    test_path: str | Path,
+    tolerance_mm: float = 0.25,
+    num_samples: int = 35000,
+    spec_path: str | Path | None = None,
+    station_dir: str | Path | None = None,
+    out_dir: str | Path | None = None,
+    part_id: str = "part_3d",
+    log_csv: bool = True,
+) -> dict[str, Any]:
+    """Run Track C (3D CAD vs Scan Metrology, GD&T, and Defect Clustering)."""
+    ref_geo = load_3d_model(ref_path, num_samples=num_samples)
+    test_geo = load_3d_model(test_path, num_samples=num_samples)
+
+    spec = None
+    if spec_path is not None and Path(spec_path).exists():
+        spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+
+    align_res = align_point_clouds(
+        source_pts=test_geo.points,
+        target_pts=ref_geo.points,
+        source_normals=test_geo.point_normals,
+        target_normals=ref_geo.point_normals,
+    )
+    metro_res = compute_signed_deviation(
+        test_points=align_res.aligned_points,
+        ref_points=ref_geo.points,
+        ref_normals=ref_geo.point_normals,
+        test_normals=align_res.aligned_normals,
+        tolerance=tolerance_mm,
+    )
+    gdt_res = inspect_gdt_features(
+        test_points=align_res.aligned_points,
+        test_normals=align_res.aligned_normals,
+        ref_dimensions=ref_geo.dimensions,
+        spec=spec,
+        ref_points=ref_geo.points,
+        ref_normals=ref_geo.point_normals,
+        dim_tol=max(tolerance_mm * 2.0, 0.50),
+    )
+    clusters = cluster_defect_sites(
+        test_points=align_res.aligned_points,
+        signed_deviations=metro_res.signed_deviations,
+        tolerance=tolerance_mm,
+        total_surface_area_mm2=ref_geo.surface_area_mm2 or 12000.0,
+        spec=spec,
+    )
+
+    overall_pass = (metro_res.verdict == "PASS") and (gdt_res.overall_verdict == "PASS")
+    overall_status = "PASS" if overall_pass else "FAIL"
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    report = {
+        "timestamp": ts,
+        "part_id": part_id,
+        "mode": "3D_SCAN",
+        "status": overall_status,
+        "reference_file": Path(ref_path).name,
+        "test_file": Path(test_path).name,
+        "tolerance_mm": float(tolerance_mm),
+        "alignment": {
+            "rmse_mm": round(float(align_res.rmse), 4),
+            "iterations": int(align_res.iterations),
+            "converged": bool(align_res.converged),
+        },
+        "metrology": {
+            "verdict": metro_res.verdict,
+            "max_deviation_mm": round(metro_res.max_deviation, 4),
+            "max_positive_mm": round(metro_res.max_positive, 4),
+            "max_negative_mm": round(metro_res.max_negative, 4),
+            "rmse_mm": round(metro_res.rmse, 4),
+            "mae_mm": round(metro_res.mae, 4),
+            "defect_ratio_pct": round(metro_res.defect_ratio * 100.0, 3),
+            "reasons": metro_res.verdict_reasons,
+        },
+        "gdt_verdict": gdt_res.overall_verdict,
+        "gdt_features": [
+            {
+                "name": f.name,
+                "nominal": f.nominal,
+                "measured": f.measured,
+                "deviation": f.deviation,
+                "tolerance": f.tolerance,
+                "unit": f.unit,
+                "verdict": f.verdict,
+            }
+            for f in gdt_res.features
+        ],
+        "defect_clusters": [
+            {
+                "cluster_id": c.cluster_id,
+                "defect_type": c.defect_type,
+                "centroid_mm": [round(float(v), 3) for v in c.centroid_local],
+                "peak_deviation_mm": round(c.peak_deviation, 3),
+                "mean_deviation_mm": round(c.mean_deviation, 3),
+                "point_count": c.point_count,
+                "estimated_area_mm2": c.estimated_area_mm2,
+            }
+            for c in clusters
+        ],
+    }
+
+    if out_dir is not None:
+        out_p = Path(out_dir)
+        out_p.mkdir(parents=True, exist_ok=True)
+        (out_p / "report_3d.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    if log_csv and station_dir is not None:
+        st_path = Path(station_dir)
+        st_path.mkdir(parents=True, exist_ok=True)
+        _append_qc_log(
+            st_path / "qc_log.csv",
+            {
+                "timestamp": ts,
+                "part_id": part_id,
+                "mode": "3D_SCAN",
+                "status": overall_status,
+                "views_checked": "3D_FULL",
+                "track_a_status": gdt_res.overall_verdict,
+                "track_b_status": metro_res.verdict,
+                "max_dim_delta_mm": round(metro_res.max_deviation, 3),
+                "max_surface_score": round(metro_res.defect_ratio * 100.0, 2),
+                "total_defects": len(clusters),
             },
         )
     return report
@@ -341,8 +479,33 @@ def main(argv: list[str] | None = None) -> int:
     p_insp.add_argument("--threshold", type=float, default=None)
     p_insp.add_argument("--out-dir", type=Path, default=None)
 
+    p_3d = sub.add_parser("inspect-3d", help="Run Track C (3D CAD vs Scan Metrology)")
+    p_3d.add_argument("--ref", required=True, type=Path, help="Reference CAD (.stp/.stl)")
+    p_3d.add_argument("--test", required=True, type=Path, help="Test 3D scan/model (.stp/.stl/.ply/.obj)")
+    p_3d.add_argument("--spec", type=Path, default=None, help="Optional spec.json from cad_multiview.py")
+    p_3d.add_argument("--station", type=Path, default=None, help="Optional station dir for qc_log.csv")
+    p_3d.add_argument("--part-id", type=str, default=None)
+    p_3d.add_argument("--tolerance-mm", type=float, default=0.25)
+    p_3d.add_argument("--samples", type=int, default=35000)
+    p_3d.add_argument("--out-dir", type=Path, default=None)
+
     args = parser.parse_args(argv)
     try:
+        if args.cmd == "inspect-3d":
+            part_id = args.part_id or datetime.now(timezone.utc).strftime("part3d_%Y%m%d_%H%M%S")
+            res = inspect_3d_part(
+                ref_path=args.ref,
+                test_path=args.test,
+                tolerance_mm=args.tolerance_mm,
+                num_samples=args.samples,
+                spec_path=args.spec,
+                station_dir=args.station,
+                out_dir=args.out_dir,
+                part_id=part_id,
+            )
+            print(json.dumps(res, indent=2))
+            return 0 if res["status"] == "PASS" else 2
+
         if args.cmd == "setup":
             normals_map = _parse_kv_pairs(args.normals)
             res = setup_station(
