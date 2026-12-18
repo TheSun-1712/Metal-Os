@@ -189,6 +189,284 @@ def load_inspector():
     return ToothbrushInspector()
 
 
+@st.cache_data(show_spinner="⏳ Projecting STEP (.stp) CAD model to 2D silhouette...")
+def _cached_step_2d(step_bytes: bytes, file_name: str, view: str, rotation_deg: int):
+    """Cache STEP-to-2D projection so UI slider tweaks stay instant."""
+    import tempfile
+    from scripts.live_compare import render_step_2d_template
+
+    suffix = Path(file_name).suffix or ".stp"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        tmp.write(step_bytes)
+        tmp_path = tmp.name
+    try:
+        return render_step_2d_template(tmp_path, view=view, rotation_deg=rotation_deg)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+def render_live_phone_tab():
+    """Live Phone / Browser Camera inspection against a Golden Photo or STEP (.stp) CAD."""
+    from scripts.live_compare import (
+        inspect_against_golden,
+        inspect_photo_against_cad_silhouette,
+    )
+
+    with st.sidebar:
+        st.markdown("### 📱 Live Phone Controls")
+        ref_mode = st.radio(
+            "Reference Source:",
+            ["📐 STEP (.stp) CAD Reference", "📷 Photo Golden Reference"],
+            index=0,
+            help="Use a .stp CAD file if you don't have a good physical part, or a photo of a good part.",
+        )
+        capture_method = st.radio(
+            "Phone Capture Input:",
+            ["📤 Phone Photo / File (HTTP & HTTPS)", "📷 Browser Live Camera (HTTPS / Localhost)"],
+            index=0,
+            help="Mobile browsers block live camera over plain HTTP Wi-Fi. Use 'Phone Photo / File' over http://<ip>:8501 to snap directly with your phone camera.",
+        )
+
+        if ref_mode.startswith("📐"):
+            cad_view = st.selectbox(
+                "CAD Projection Angle:",
+                [
+                    "Auto-Flat (Main Face)",
+                    "Part Side Profile",
+                    "Part End Profile",
+                    "Top (+Z)",
+                    "Bottom (-Z)",
+                    "Front (+Y)",
+                    "Back (-Y)",
+                    "Right (+X)",
+                    "Left (-X)",
+                ],
+                index=0,
+            )
+            cad_rot = st.selectbox("Rotate Template:", [0, 90, 180, 270], index=0)
+            polarity = st.selectbox(
+                "Background Separation:",
+                [
+                    "Dark part on light background",
+                    "Manual Threshold (Dark Part)",
+                    "Manual Threshold (Light Part)",
+                    "Smart Foreground (GrabCut)",
+                    "Auto",
+                    "Light part on dark background",
+                ],
+                index=0,
+            )
+            manual_thresh = 55
+            if polarity.startswith("Manual Threshold"):
+                manual_thresh = st.slider(
+                    "Brightness Cutoff (0–255):",
+                    min_value=10,
+                    max_value=240,
+                    value=55,
+                    step=5,
+                    help="Lower = only darker pixels count as part (cuts out shadows/background).",
+                )
+            outer_only = st.checkbox(
+                "Outer Profile Only (Ignore Glare & Holes)",
+                value=True,
+                help="Recommended for phone photos so glossy ridge reflections and shadowed holes don't cause false fails.",
+            )
+            min_iou_pct = st.slider("Min Shape Match (IoU %):", 60.0, 98.0, 88.0, 1.0)
+            min_area = st.slider("Min Defect Area (px):", 50, 2000, 250, 50)
+        else:
+            threshold = st.slider(
+                "Sensitivity Threshold:",
+                min_value=0.05,
+                max_value=0.60,
+                value=0.22,
+                step=0.01,
+                help="Lower = flags smaller color/surface differences.",
+            )
+            min_area = st.slider(
+                "Min Defect Area (px):",
+                min_value=20,
+                max_value=1000,
+                value=120,
+                step=20,
+            )
+            auto_align = st.checkbox(
+                "Auto-align Test to Golden (ORB)",
+                value=True,
+                help="Compensates for slight phone hand-held angle/position shifts.",
+            )
+            if st.button("🗑️ Clear Golden Reference"):
+                st.session_state.pop("live_golden_img", None)
+                st.rerun()
+
+    st.markdown("""
+    <div class="system-header">
+        <h1 class="system-title"><span>📱</span> LIVE PHONE CAMERA INSPECTION</h1>
+        <p class="system-subtitle">
+            Inspect your physical sample from your phone browser against a .stp CAD silhouette or a Golden Reference photo.
+        </p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    if ref_mode.startswith("📐"):
+        col_ref, col_test = st.columns(2)
+        ref_mask = None
+
+        with col_ref:
+            st.markdown("#### 1️⃣ Good Reference (.stp CAD)")
+            step_file = st.file_uploader(
+                "Upload Good Reference (.stp / .step)",
+                type=["stp", "step"],
+                key="live_step_ref",
+            )
+            if step_file is not None:
+                preview_rgb, ref_mask = _cached_step_2d(
+                    step_file.getvalue(), step_file.name, cad_view, cad_rot
+                )
+                st.image(
+                    preview_rgb,
+                    caption=f"CAD 2D Silhouette ({cad_view}, {cad_rot}°)",
+                    width="stretch",
+                )
+            else:
+                st.info("Upload your `.stp` file and pick the angle that matches your phone view.")
+
+        with col_test:
+            st.markdown("#### 2️⃣ Physical Test Sample")
+            st.caption("Place the part on a plain, contrasting surface (e.g., white paper or dark mat) and snap from straight above.")
+            if capture_method.startswith("📷"):
+                test_file = st.camera_input("Capture Test Sample", key="live_cad_test_cam")
+            else:
+                test_file = st.file_uploader(
+                    "Snap or Upload Test Sample Photo",
+                    type=["jpg", "jpeg", "png", "webp", "bmp"],
+                    key="live_cad_test_file",
+                )
+            test_img = Image.open(test_file).convert("RGB") if test_file is not None else None
+            if test_img is not None:
+                st.image(test_img, caption="Captured Test Sample", width="stretch")
+
+        if ref_mask is None or test_img is None:
+            return
+
+        with st.spinner("🔍 Extracting part silhouette and comparing to STEP CAD..."):
+            res = inspect_photo_against_cad_silhouette(
+                ref_mask=ref_mask,
+                test_image=test_img,
+                min_iou_pct=min_iou_pct,
+                min_area=min_area,
+                polarity=polarity,
+                manual_thresh=manual_thresh,
+                outer_only=outer_only,
+            )
+
+        if res["is_fail"]:
+            st.markdown(f"""
+            <div class="verdict-fail">
+                <div class="verdict-title" style="color: #ef4444;">🚨 FAIL — SHAPE MISMATCH ({res['defect_count']} REGION(S))</div>
+                <div class="verdict-desc" style="color: #fca5a5;">
+                    CAD Shape Match (IoU): <strong>{res['iou_pct']:.1f}%</strong> (Required: ≥ {min_iou_pct:.0f}%).
+                    Red = missing material vs. CAD · Orange = excess material/burr.
+                </div>
+            </div>
+            """, unsafe_allow_html=True)
+        else:
+            st.markdown(f"""
+            <div class="verdict-pass">
+                <div class="verdict-title" style="color: #22c55e;">✅ PASS — MATCHES STEP CAD SILHOUETTE</div>
+                <div class="verdict-desc" style="color: #86efac;">
+                    CAD Shape Match (IoU): <strong>{res['iou_pct']:.1f}%</strong> (Required: ≥ {min_iou_pct:.0f}%).
+                </div>
+            </div>
+            """, unsafe_allow_html=True)
+
+        r_col1, r_col2 = st.columns(2)
+        with r_col1:
+            st.markdown("**CAD Outline (Green) vs. Sample Overlay**")
+            st.image(res["overlay_rgb"], width="stretch")
+        with r_col2:
+            st.markdown("**Extracted Sample Silhouette (Check Background Separation)**")
+            st.image(res["extracted_mask_rgb"], width="stretch")
+        return
+
+    col_ref, col_test = st.columns(2)
+
+    with col_ref:
+        st.markdown("#### 1️⃣ Golden (Good) Reference")
+        if capture_method.startswith("📷"):
+            ref_file = st.camera_input("Capture Golden Reference", key="live_ref_cam")
+        else:
+            ref_file = st.file_uploader(
+                "Snap or Upload Golden Part Photo",
+                type=["jpg", "jpeg", "png", "webp", "bmp"],
+                key="live_ref_file",
+            )
+        if ref_file is not None:
+            st.session_state["live_golden_img"] = Image.open(ref_file).convert("RGB")
+
+        if "live_golden_img" in st.session_state:
+            st.image(st.session_state["live_golden_img"], caption="Active Golden Reference", width="stretch")
+        else:
+            st.info("Capture or upload 1 good sample photo first.")
+
+    with col_test:
+        st.markdown("#### 2️⃣ Physical Test Sample")
+        if capture_method.startswith("📷"):
+            test_file = st.camera_input("Capture Test Sample", key="live_test_cam")
+        else:
+            test_file = st.file_uploader(
+                "Snap or Upload Test Sample Photo",
+                type=["jpg", "jpeg", "png", "webp", "bmp"],
+                key="live_test_file",
+            )
+        test_img = Image.open(test_file).convert("RGB") if test_file is not None else None
+        if test_img is not None:
+            st.image(test_img, caption="Captured Test Sample", width="stretch")
+        else:
+            st.info("Capture or upload a test sample photo to inspect.")
+
+    if "live_golden_img" not in st.session_state or test_img is None:
+        return
+
+    with st.spinner("🔍 Aligning and comparing test sample against Golden Reference..."):
+        res = inspect_against_golden(
+            ref_image=st.session_state["live_golden_img"],
+            test_image=test_img,
+            threshold=threshold,
+            min_area=min_area,
+            align=auto_align,
+        )
+
+    if res["is_fail"]:
+        st.markdown(f"""
+        <div class="verdict-fail">
+            <div class="verdict-title" style="color: #ef4444;">🚨 FAIL — {res['defect_count']} DIFFERENCE(S) DETECTED</div>
+            <div class="verdict-desc" style="color: #fca5a5;">
+                Flagged coverage: <strong>{res['coverage_pct']:.2f}%</strong> · Peak difference: <strong>{res['max_score']:.2f}</strong>
+                · Alignment: <strong>{'ORB Matched' if res['aligned_ok'] else 'Direct Resize'}</strong>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+    else:
+        st.markdown(f"""
+        <div class="verdict-pass">
+            <div class="verdict-title" style="color: #22c55e;">✅ PASS — MATCHES GOLDEN REFERENCE</div>
+            <div class="verdict-desc" style="color: #86efac;">
+                No regions exceeded threshold ({threshold:.2f}) with area ≥ {min_area} px.
+                Alignment: <strong>{'ORB Matched' if res['aligned_ok'] else 'Direct Resize'}</strong>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+    r_col1, r_col2 = st.columns(2)
+    with r_col1:
+        st.markdown("**Detected Differences (Aligned)**")
+        st.image(res["annotated_rgb"], width="stretch")
+    with r_col2:
+        st.markdown("**Difference Heatmap Overlay**")
+        st.image(res["overlay_rgb"], width="stretch")
+
+
 def main():
     # ==========================
     # TOP-LEVEL MODALITY SWITCH
@@ -198,20 +476,40 @@ def main():
         modality = st.radio(
             "Select Inspection System:",
             [
+                "📱 Live Phone Camera (Any Part)",
                 "🧊 3D CAD Metrology (CATIA AP203)",
                 "📷 2D Optical Inspection (PatchCore AOI)",
             ],
             index=0,
-            help="Switch between 3D volumetric CAD metrology and 2D multi-view optical inspection.",
+            help="Switch between Live Phone Camera comparison, 3D volumetric CAD metrology, and 2D PatchCore optical inspection.",
         )
         st.markdown("---")
+
+    if modality == "📱 Live Phone Camera (Any Part)":
+        render_live_phone_tab()
+        return
 
     if modality == "🧊 3D CAD Metrology (CATIA AP203)":
         from scripts.ui_3d_inspector import render_3d_inspection_tab
         render_3d_inspection_tab()
         return
 
-    inspector = load_inspector()
+    try:
+        inspector = load_inspector()
+    except ModuleNotFoundError as exc:
+        st.error(
+            f"PatchCore AOI requires `{exc.name}` (PyTorch + Anomalib), which is not installed in `.venv`."
+        )
+        st.info(
+            "For your own physical sample, switch to **📱 Live Phone Camera (Any Part)** in the sidebar—it runs without PyTorch or `.ckpt` weights."
+        )
+        return
+    except FileNotFoundError as exc:
+        st.error(f"Missing PatchCore model weights: `{exc}`")
+        st.info(
+            "Place `patchcore_toothbrush_512.ckpt` in `weights/`, or use **📱 Live Phone Camera (Any Part)** in the sidebar."
+        )
+        return
 
     # Pre-defined test sample catalog
     sample_presets = {
@@ -501,7 +799,7 @@ def main():
     with tab1:
         st.markdown("#### 🎯 Operator-Ready Pinpoint Inspection HUD")
         st.caption("Includes glowing target reticles, leader-line callout card, and integrated 5x Microscope Comparison Inset.")
-        st.image(result["pinpoint_hud_rgb"], use_container_width=True)
+        st.image(result["pinpoint_hud_rgb"], width="stretch")
 
         # Download button for the HUD image
         buf = io.BytesIO()
@@ -529,7 +827,7 @@ def main():
                     primary_defect["peak"][0] if primary_defect else 0,
                     primary_defect["peak"][1] if primary_defect else 0,
                 ), unsafe_allow_html=True)
-                st.image(result["microscope_defect_crop"], use_container_width=True)
+                st.image(result["microscope_defect_crop"], width="stretch")
 
             with m_col2:
                 if result["microscope_ref_crop"] is not None:
@@ -539,7 +837,7 @@ def main():
                         <span style="color: #cbd5e1; font-size: 13px;">Camera Viewpoint Reference: <strong>{}</strong></span>
                     </div>
                     """.format(selected_view), unsafe_allow_html=True)
-                    st.image(result["microscope_ref_crop"], use_container_width=True)
+                    st.image(result["microscope_ref_crop"], width="stretch")
                 else:
                     st.info("ℹ️ **Golden Standard Reference Registration:** Cross-referencing against the certified Golden Standard is designed for parts matching the Real-IAD camera framing (full toothbrush). For extreme macro shots or different toothbrush designs, cross-referencing is disabled.")
 
@@ -559,10 +857,10 @@ def main():
         h_col1, h_col2 = st.columns(2)
         with h_col1:
             st.markdown("**Thermal Energy Gradient (Jet Colormap)**")
-            st.image(result["heatmap_rgb"], use_container_width=True)
+            st.image(result["heatmap_rgb"], width="stretch")
         with h_col2:
             st.markdown("**Blended Projection (Heatmap over Part)**")
-            st.image(result["overlay_rgb"], use_container_width=True)
+            st.image(result["overlay_rgb"], width="stretch")
 
         st.markdown(f"""
         **Anomaly Statistics:**
@@ -574,7 +872,7 @@ def main():
     with tab4:
         st.markdown("#### 📷 Unadulterated Sensor Capture")
         st.caption(f"Original high-resolution camera feed for `{sample_name}` ({selected_view}).")
-        st.image(result["raw_image_rgb"], use_container_width=True)
+        st.image(result["raw_image_rgb"], width="stretch")
 
     with tab5:
         st.markdown("#### 📊 Model Architecture & Training Diagnostics")

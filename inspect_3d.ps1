@@ -7,10 +7,10 @@ param (
     [string]$outHtml = "results/3d_inspection_view.html"
 )
 
-$PSScriptRoot = Split-Path -Parent -Path $MyInvocation.MyCommand.Definition
-Set-Location $PSScriptRoot
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+Set-Location $ScriptDir
 
-$python = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+$python = Join-Path $ScriptDir ".venv\Scripts\python.exe"
 
 if (-not (Test-Path $python)) {
     Write-Error "Virtual environment not found at $python"

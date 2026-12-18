@@ -1,15 +1,15 @@
 {
   "reference_file": "0101BA302380N_010 XYZ.stp",
-  "test_file": "samples_3d/golden_part.stl",
+  "test_file": "samples_3d/part_with_dent.stl",
   "tolerance_mm": 0.2,
-  "operational_verdict": "PASS",
+  "operational_verdict": "FAIL",
   "metrology": {
-    "max_deviation_mm": 0.25437076559933797,
-    "max_positive_mm": 0.7055351236099252,
-    "max_negative_mm": -0.7180182578668511,
-    "rmse_mm": 0.029192410878497915,
-    "mae_mm": 0.008579429621066321,
-    "defect_ratio_pct": 0.2875,
+    "max_deviation_mm": 0.46285298104906397,
+    "max_positive_mm": 0.6851569560447782,
+    "max_negative_mm": -0.9143016354926925,
+    "rmse_mm": 0.041441090007420994,
+    "mae_mm": 0.012222141353532216,
+    "defect_ratio_pct": 0.8099999999999999,
     "surface_verdict": "PASS",
     "failure_reasons": []
   },
@@ -17,32 +17,32 @@
     {
       "name": "Countersunk Hole #1 Pilot Dia",
       "nominal": 7.0,
-      "measured": 7.05,
-      "deviation": 0.04999999999999982,
+      "measured": 7.03,
+      "deviation": 0.03000000000000025,
       "tolerance": 0.15,
       "verdict": "PASS"
     },
     {
       "name": "Countersunk Hole #1 Top Bevel",
       "nominal": 11.2,
-      "measured": 11.01,
-      "deviation": -0.1899999999999995,
+      "measured": 11.32,
+      "deviation": 0.120000000000001,
       "tolerance": 0.4,
       "verdict": "PASS"
     },
     {
       "name": "Countersunk Hole #2 Pilot Dia",
       "nominal": 7.0,
-      "measured": 6.91,
-      "deviation": -0.08999999999999986,
+      "measured": 6.82,
+      "deviation": -0.17999999999999972,
       "tolerance": 0.15,
-      "verdict": "PASS"
+      "verdict": "FAIL"
     },
     {
       "name": "Countersunk Hole #2 Top Bevel",
       "nominal": 11.2,
-      "measured": 11.16,
-      "deviation": -0.03999999999999915,
+      "measured": 11.3,
+      "deviation": 0.10000000000000142,
       "tolerance": 0.4,
       "verdict": "PASS"
     },
@@ -57,43 +57,43 @@
     {
       "name": "Cylindrical Boss Inner Diameter",
       "nominal": 20.0,
-      "measured": 20.32,
-      "deviation": 0.3200000000000003,
+      "measured": 20.27,
+      "deviation": 0.2699999999999996,
       "tolerance": 0.35,
       "verdict": "PASS"
     },
     {
       "name": "Cylindrical Boss Outer Diameter",
       "nominal": 26.0,
-      "measured": 26.05,
-      "deviation": 0.05000000000000071,
+      "measured": 26.09,
+      "deviation": 0.08999999999999986,
       "tolerance": 0.35,
       "verdict": "PASS"
     }
   ],
   "defect_clusters": [
     {
-      "cluster_id": 2,
-      "type": "BURR / MATERIAL EXCESS",
-      "peak_mm": 0.6708159313892781,
-      "mean_mm": 0.17272227880331598,
-      "area_mm2": 6.3,
+      "cluster_id": 1,
+      "type": "DENT / MATERIAL UNDERFILL",
+      "peak_mm": 0.846411079880844,
+      "mean_mm": -0.2999975495097528,
+      "area_mm2": 67.2,
       "world_centroid": [
-        1608.6709635874868,
-        -571.6411049522272,
-        1132.4477142080182
+        1610.3876038268056,
+        -569.7329234149646,
+        1136.911061353563
       ]
     },
     {
-      "cluster_id": 1,
+      "cluster_id": 2,
       "type": "HOLE DEFORMATION",
-      "peak_mm": 0.5747427956221037,
-      "mean_mm": -0.338954342751587,
-      "area_mm2": 3.0,
+      "peak_mm": 0.8281392629283816,
+      "mean_mm": -0.3697316939698096,
+      "area_mm2": 5.1,
       "world_centroid": [
-        1608.502618217341,
-        -569.5602091976816,
-        1088.9207300931791
+        1607.9623161248578,
+        -574.330680537884,
+        1091.4095279342732
       ]
     }
   ]
