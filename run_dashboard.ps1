@@ -1,6 +1,6 @@
 # Launch Toothbrush Quality Inspection AI Dashboard
-$PSScriptRoot = Split-Path -Parent -Path $MyInvocation.MyCommand.Definition
-Set-Location $PSScriptRoot
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+Set-Location $ScriptDir
 
 Write-Host "========================================================" -ForegroundColor Cyan
 Write-Host "  Launching Toothbrush Quality Inspection AI Dashboard..." -ForegroundColor Green
