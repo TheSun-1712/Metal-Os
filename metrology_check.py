@@ -431,6 +431,7 @@ def inspect_metrology(
     tolerance_mm: float = 0.5,
     out_overlay: str | Path | None = None,
     calib_params: dict | None = None,
+    auto_scale: bool = False,
 ) -> dict:
     """Run Track A 2D dimensional metrology inspection against CAD spec.json."""
     cad_path = Path(cad_dir)
@@ -467,7 +468,12 @@ def inspect_metrology(
     img_arr = _load_image(image)
     test_mask, outer_raw, hole_raw = extract_foreground_and_contours(img_arr)
 
-    scale_to_cad = resolved_mm_per_px * cad_px_per_mm
+    if auto_scale and np.any(test_mask > 0) and np.any(cad_mask > 0):
+        scale_to_cad = float(np.sqrt(float(np.sum(cad_mask > 0)) / float(np.sum(test_mask > 0))))
+        resolved_mm_per_px = scale_to_cad / cad_px_per_mm
+        scale_source = "auto_fit_to_cad"
+    else:
+        scale_to_cad = resolved_mm_per_px * cad_px_per_mm
     align_res = align_to_cad_mask(test_mask, cad_mask, scale_to_cad=scale_to_cad)
     M_fwd = align_res["warp_matrix_2x3"]
     M_inv = cv2.invertAffineTransform(M_fwd)

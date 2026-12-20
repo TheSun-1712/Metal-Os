@@ -501,6 +501,11 @@ elif selected_page == "2. Inspect part":
                 surf_thr = st.slider("2D surface sensitivity", 0.4, 2.5, float(st.session_state["surf_threshold"]), 0.05)
             with t3:
                 tol_3d = st.slider("3D tolerance (± mm)", 0.05, 1.0, float(st.session_state["tol_3d_mm"]), 0.05)
+            auto_scale_2d = st.checkbox(
+                "Auto-fit camera scale to CAD (for uncalibrated phone photos)",
+                value=(src_mode == "Upload part files"),
+                help="Rescales uncalibrated 2D uploads isotropically to match CAD area while still checking aspect ratio, bends, and holes.",
+            )
 
         can_run = (not need_2d or (station_ready and bool(images_to_check))) and (not need_3d or test_3d_path is not None)
         run_clicked = st.button(
@@ -523,6 +528,7 @@ elif selected_page == "2. Inspect part":
                     tolerance_mm=tol_2d,
                     threshold=surf_thr,
                     part_id=part_id,
+                    auto_scale=auto_scale_2d,
                 )
 
         if need_3d and test_3d_path is not None:
@@ -569,23 +575,19 @@ elif selected_page == "2. Inspect part":
                         ta_p = comb_p.parent / f"{safe_v}_track_a.png"
                         tb_p = Path(tb["overlay_path"]) if tb.get("overlay_path") else (comb_p.parent / f"{safe_v}_track_b.png")
 
-                        if ta_p.exists() and tb_p.exists():
-                            ov_c1, ov_c2 = st.columns(2, gap="medium")
-                            with ov_c1:
-                                st.image(str(ta_p), caption="Track A — Dimensional metrology", width="stretch")
-                            with ov_c2:
-                                st.image(str(tb_p), caption="Track B — Surface defect heatmap", width="stretch")
-                        elif comb_p.exists():
-                            st.image(
-                                str(comb_p),
-                                alt=f"{v} side-by-side dimensional metrology and surface defect heatmap",
-                                width="stretch",
-                            )
-
                         _render_view_reasoning(v, v_rep, tol_2d)
 
-                        c1, c2 = st.columns(2)
-                        with c1:
+                        dim_tab, def_tab = st.tabs([
+                            f"Dimensional metrology ({ta['status']})",
+                            f"Visual defects ({tb['status']})",
+                        ])
+
+                        with dim_tab:
+                            if ta_p.exists():
+                                st.image(str(ta_p), caption="Track A — Dimensional metrology", width="stretch")
+                            elif comb_p.exists():
+                                st.image(str(comb_p), width="stretch")
+
                             st.markdown("**Dimensional measurements (mm)**")
                             rows = []
                             od = ta.get("outer_dimensions", {})
@@ -632,7 +634,12 @@ elif selected_page == "2. Inspect part":
                                 })
                             st.dataframe(rows, width="stretch", hide_index=True)
 
-                        with c2:
+                        with def_tab:
+                            if tb_p.exists():
+                                st.image(str(tb_p), caption="Track B — Visual defects & anomaly heatmap", width="stretch")
+                            elif comb_p.exists():
+                                st.image(str(comb_p), width="stretch")
+
                             st.markdown("**Top surface defects (ranked)**")
                             if tb["defects"]:
                                 surf_rows = [

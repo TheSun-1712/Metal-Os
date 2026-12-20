@@ -194,6 +194,7 @@ def inspect_views(
     out_dir: str | Path | None = None,
     part_id: str = "part",
     log_csv: bool = True,
+    auto_scale: bool = False,
 ) -> dict[str, Any]:
     """Run Track A + Track B across all provided views using cached station assets."""
     st_path = Path(station_dir)
@@ -233,6 +234,7 @@ def inspect_views(
             mm_per_px=mm_per_px,
             tolerance_mm=tolerance_mm,
             out_overlay=a_overlay_p,
+            auto_scale=auto_scale,
         )
 
         detector = DefectDetector.load_model(st_path / cfg["views"][view]["model_file"], threshold=resolved_thr)

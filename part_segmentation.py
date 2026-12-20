@@ -241,10 +241,36 @@ def isolate_part_grayscale(
         keep_lbl = 1 + int(np.argmax(areas))
         fg_crop = ((fg_lbl == keep_lbl).astype(np.uint8)) * 255
 
+    # Refine outer boundary using GrabCut on a fast downscaled BGR crop (when available)
+    if image.ndim == 3 and image.shape[2] >= 3 and np.any(fg_crop > 0):
+        gc_scale = min(1.0, 400.0 / max(ch, cw))
+        gw, gh = max(32, int(round(cw * gc_scale))), max(32, int(round(ch * gc_scale)))
+        gc_bgr = cv2.resize(image[y0:y1, x0:x1, :3], (gw, gh), interpolation=cv2.INTER_AREA)
+        gc_fg = cv2.resize(fg_crop, (gw, gh), interpolation=cv2.INTER_NEAREST) > 0
+
+        gc_mask = np.full((gh, gw), cv2.GC_PR_BGD, dtype=np.uint8)
+        gc_mask[:2, :] = gc_mask[-2:, :] = gc_mask[:, :2] = gc_mask[:, -2:] = cv2.GC_BGD
+        gc_mask[gc_fg] = cv2.GC_PR_FGD
+        core = cv2.erode(gc_fg.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
+        if np.any(core):
+            gc_mask[core] = cv2.GC_FGD
+
+        if np.any(gc_mask == cv2.GC_BGD) and np.any((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD)):
+            bgd_model = np.zeros((1, 65), np.float64)
+            fgd_model = np.zeros((1, 65), np.float64)
+            try:
+                cv2.grabCut(gc_bgr, gc_mask, None, bgd_model, fgd_model, 2, cv2.GC_INIT_WITH_MASK)
+                gc_out = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+                gc_full = cv2.resize(gc_out, (cw, ch), interpolation=cv2.INTER_NEAREST)
+                # Union GrabCut outer recovery with our hole-preserving mask, keeping interior holes from fg_crop
+                fg_crop = np.where((gc_full > 0) & (fg_crop == 0) & (crop < c_bg_med - low_t), 255, fg_crop).astype(np.uint8)
+            except cv2.error:
+                pass
+
     # Fill glare holes inside fg_crop while preserving real through-holes
     fg_area = int(np.sum(fg_crop > 0))
     if fg_area > 0:
-        min_hole_area = max(64, int(0.004 * fg_area))
+        min_hole_area = max(64, int(0.002 * fg_area))
         inv = (fg_crop == 0).astype(np.uint8)
         n_inv, inv_lbl, inv_stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=8)
         for k in range(1, n_inv):
@@ -264,7 +290,7 @@ def isolate_part_grayscale(
             if cnts:
                 hull_area = float(cv2.contourArea(cv2.convexHull(cnts[0])))
                 solidity = float(harea) / max(hull_area, 1.0)
-            if p95_hole > min(242.0, c_bg_med + 18.0) or solidity < 0.72:
+            if p95_hole > min(248.0, c_bg_med + 18.0) or solidity < 0.88:
                 fg_crop[inv_lbl == k] = 255
 
     part_vals = crop[fg_crop > 0]
