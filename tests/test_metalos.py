@@ -913,5 +913,53 @@ class TestTrack3DMetrology(unittest.TestCase):
             self.assertTrue((st_dir / "qc_log.csv").is_file())
 
 
+class PartSegmentationTests(unittest.TestCase):
+    def test_isolate_part_removes_cluttered_background_and_keeps_holes(self):
+        from part_segmentation import isolate_part_grayscale
+
+        # Simulate cluttered border (textured rug), white paper sheet, and dark metal part with a hole
+        img = np.random.default_rng(42).integers(40, 110, size=(600, 600, 3), dtype=np.uint8)
+        cv2.rectangle(img, (60, 60), (540, 540), (230, 230, 230), -1)  # white paper
+        cv2.rectangle(img, (210, 150), (390, 450), (38, 38, 38), -1)  # dark part
+        cv2.circle(img, (300, 240), 22, (230, 230, 230), -1)  # interior through-hole
+
+        clean_gray, fg_mask = isolate_part_grayscale(img)
+        self.assertEqual(clean_gray.ndim, 2)
+        self.assertLess(clean_gray.shape[0], 400)
+        self.assertLess(clean_gray.shape[1], 300)
+
+        # Border of cropped output must be uniform background (245)
+        self.assertEqual(int(np.median(clean_gray[0, :])), 245)
+        self.assertEqual(int(np.median(clean_gray[-1, :])), 245)
+
+        # Interior hole must remain open (0 in fg_mask)
+        n_lbl, _, stats, _ = cv2.connectedComponentsWithStats((fg_mask == 0).astype(np.uint8), connectivity=8)
+        interior_holes = [
+            stats[k, cv2.CC_STAT_AREA]
+            for k in range(1, n_lbl)
+            if stats[k, cv2.CC_STAT_LEFT] > 5 and stats[k, cv2.CC_STAT_TOP] > 5
+            and (stats[k, cv2.CC_STAT_LEFT] + stats[k, cv2.CC_STAT_WIDTH]) < fg_mask.shape[1] - 5
+            and (stats[k, cv2.CC_STAT_TOP] + stats[k, cv2.CC_STAT_HEIGHT]) < fg_mask.shape[0] - 5
+        ]
+        self.assertEqual(len(interior_holes), 1)
+        self.assertGreater(interior_holes[0], 1000)
+
+    def test_isolate_real_plant_photo_if_present(self):
+        from part_segmentation import decode_image_bytes, isolate_part_grayscale
+
+        for fname in ("1000189318.jpg", "1000189323.jpg"):
+            sample_p = REPO_ROOT / "test_fixtures" / "test_images" / "original_images" / fname
+            if not sample_p.exists():
+                self.skipTest(f"original_images/{fname} not present")
+            bgr = decode_image_bytes(sample_p.read_bytes())
+            clean_gray, fg_mask = isolate_part_grayscale(bgr)
+            self.assertEqual(clean_gray.ndim, 2)
+            self.assertLess(clean_gray.shape[0], bgr.shape[0])
+            self.assertLess(clean_gray.shape[1], bgr.shape[1])
+            self.assertGreater(float(np.mean(fg_mask > 0)), 0.25)
+            # Specular glare on dark metal must be suppressed
+            self.assertLessEqual(int(np.max(clean_gray[fg_mask > 0])), 150)
+
+
 if __name__ == "__main__":
     unittest.main()

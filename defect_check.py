@@ -702,12 +702,36 @@ class DefectDetector:
         contours, _ = cv2.findContours(self.cad_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(vis, contours, -1, (0, 220, 120), 1)
 
+        # Draw at most top 15 distinct (non-heavily-overlapping) defect boxes with numbered labels
+        drawn_boxes: list[tuple[int, int, int, int]] = []
+        shown = 0
         for d in defects:
             x, y, w, h = d["bbox_px"]
+            # Skip tiny sub-boxes that are >60% inside an already-drawn higher-score box
+            area_d = max(1, w * h)
+            overlaps = False
+            for dx0, dy0, dw0, dh0 in drawn_boxes:
+                ix0, iy0 = max(x, dx0), max(y, dy0)
+                ix1, iy1 = min(x + w, dx0 + dw0), min(y + h, dy0 + dh0)
+                if ix1 > ix0 and iy1 > iy0:
+                    inter = (ix1 - ix0) * (iy1 - iy0)
+                    if inter / area_d > 0.60:
+                        overlaps = True
+                        break
+            if overlaps:
+                continue
+
+            shown += 1
+            drawn_boxes.append((x, y, w, h))
             color = _DEFECT_COLORS.get(d["type"], (0, 255, 255))
             cv2.rectangle(vis, (x, y), (x + w, y + h), color, 2)
-            label = f"{d['type']} {d['score']:.2f}"
-            cv2.putText(vis, label, (x, max(16, y - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
+            label = f"#{shown} {d['type']} {d['score']:.2f}"
+            ly = max(18, y - 6)
+            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+            cv2.rectangle(vis, (x, ly - th - 4), (x + tw + 6, ly + 3), (20, 20, 20), -1)
+            cv2.putText(vis, label, (x + 3, ly - 1), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
+            if shown >= 15:
+                break
 
         banner_color = (0, 180, 60) if status == "PASS" else (0, 0, 220)
         cv2.rectangle(vis, (0, 0), (vis.shape[1], 34), (20, 22, 26), -1)

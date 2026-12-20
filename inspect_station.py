@@ -150,6 +150,18 @@ def _append_qc_log(log_path: Path, row: dict[str, Any]) -> None:
         "total_defects",
     ]
     write_header = not log_path.exists()
+    if not write_header:
+        with log_path.open("r", newline="", encoding="utf-8") as rf:
+            reader = csv.DictReader(rf)
+            existing_fields = reader.fieldnames or []
+            if existing_fields != fields:
+                old_rows = list(reader)
+                with log_path.open("w", newline="", encoding="utf-8") as wf:
+                    writer = csv.DictWriter(wf, fieldnames=fields)
+                    writer.writeheader()
+                    for r in old_rows:
+                        writer.writerow({k: r.get(k, "") for k in fields})
+
     with log_path.open("a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
         if write_header:
@@ -168,7 +180,9 @@ def _max_dim_delta(metro_res: dict[str, Any]) -> float:
     for s in metro_res.get("obround_slots", []):
         deltas.extend([abs(float(s.get("delta_width_mm", 0.0))), abs(float(s.get("delta_height_mm", 0.0)))])
     for d in metro_res.get("hole_distances", []):
-        deltas.append(abs(float(d.get("delta_mm", 0.0))))
+        val = d.get("delta_mm")
+        if val is not None:
+            deltas.append(abs(float(val)))
     return round(max(deltas) if deltas else 0.0, 3)
 
 
