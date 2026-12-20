@@ -248,6 +248,7 @@ def render_live_phone_tab():
             polarity = st.selectbox(
                 "Background Separation:",
                 [
+                    "Meta SAM 2.1 (AI Segment Anything)",
                     "Dark part on light background",
                     "Manual Threshold (Dark Part)",
                     "Manual Threshold (Light Part)",
@@ -267,11 +268,12 @@ def render_live_phone_tab():
                     step=5,
                     help="Lower = only darker pixels count as part (cuts out shadows/background).",
                 )
-            outer_only = st.checkbox(
-                "Outer Profile Only (Ignore Glare & Holes)",
+            detect_holes = st.checkbox(
+                "Detect Holes & Internal Features (Circles / Slots)",
                 value=True,
-                help="Recommended for phone photos so glossy ridge reflections and shadowed holes don't cause false fails.",
+                help="Detects fastener holes and internal cutouts inside the part while filtering out ridge glare.",
             )
+            outer_only = not detect_holes
             min_iou_pct = st.slider("Min Shape Match (IoU %):", 60.0, 98.0, 88.0, 1.0)
             min_area = st.slider("Min Defect Area (px):", 50, 2000, 250, 50)
         else:
@@ -365,7 +367,8 @@ def render_live_phone_tab():
             <div class="verdict-fail">
                 <div class="verdict-title" style="color: #ef4444;">🚨 FAIL — SHAPE MISMATCH ({res['defect_count']} REGION(S))</div>
                 <div class="verdict-desc" style="color: #fca5a5;">
-                    CAD Shape Match (IoU): <strong>{res['iou_pct']:.1f}%</strong> (Required: ≥ {min_iou_pct:.0f}%).
+                    CAD Shape Match (IoU): <strong>{res['iou_pct']:.1f}%</strong> (Required: ≥ {min_iou_pct:.0f}%) ·
+                    Holes: <strong>{res.get('sample_holes', 0)}</strong> (CAD: <strong>{res.get('cad_holes', 0)}</strong>).
                     Red = missing material vs. CAD · Orange = excess material/burr.
                 </div>
             </div>
@@ -375,7 +378,8 @@ def render_live_phone_tab():
             <div class="verdict-pass">
                 <div class="verdict-title" style="color: #22c55e;">✅ PASS — MATCHES STEP CAD SILHOUETTE</div>
                 <div class="verdict-desc" style="color: #86efac;">
-                    CAD Shape Match (IoU): <strong>{res['iou_pct']:.1f}%</strong> (Required: ≥ {min_iou_pct:.0f}%).
+                    CAD Shape Match (IoU): <strong>{res['iou_pct']:.1f}%</strong> (Required: ≥ {min_iou_pct:.0f}%) ·
+                    Holes: <strong>{res.get('sample_holes', 0)}</strong> (CAD: <strong>{res.get('cad_holes', 0)}</strong>).
                 </div>
             </div>
             """, unsafe_allow_html=True)
