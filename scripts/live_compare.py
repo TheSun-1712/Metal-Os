@@ -285,6 +285,52 @@ def _carve_interior_holes(binary: np.ndarray, gray: np.ndarray) -> np.ndarray:
     return out
 
 
+def _traditional_hybrid_segment(bgr: np.ndarray, gray: np.ndarray) -> np.ndarray:
+    """Pure OpenCV segmentation combining dual-polarity Otsu, edge closure, and centrality."""
+    h, w = bgr.shape[:2]
+    img_area = float(h * w)
+    cx_img, cy_img = w / 2.0, h / 2.0
+
+    # Smooth texture noise while preserving sharp part edges
+    smooth = cv2.bilateralFilter(gray, 7, 50, 50)
+    edges = cv2.Canny(smooth, 35, 110)
+    edge_closed = cv2.dilate(edges, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+
+    candidates = []
+    for th_flag in (cv2.THRESH_BINARY_INV, cv2.THRESH_BINARY):
+        _, th = cv2.threshold(smooth, 0, 255, th_flag + cv2.THRESH_OTSU)
+        # Bridge edge breaks (e.g., glossy ridge highlights) along the part perimeter
+        fused = cv2.bitwise_or(th, edge_closed)
+        fused = cv2.morphologyEx(
+            fused, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+        )
+        fused = cv2.morphologyEx(
+            fused, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        )
+        cnts, _ = cv2.findContours(fused, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        for c in cnts:
+            area = cv2.contourArea(c)
+            if not (0.01 * img_area < area < 0.45 * img_area):
+                continue
+            x, y, bw, bh = cv2.boundingRect(c)
+            touches_edge = (x <= 4 or y <= 4 or (x + bw) >= (w - 4) or (y + bh) >= (h - 4))
+            dist_center = ((x + bw / 2.0 - cx_img) ** 2 + (y + bh / 2.0 - cy_img) ** 2) ** 0.5
+            score = area / (1.0 + 2.0 * dist_center / max(w, h))
+            candidates.append((touches_edge, score, c))
+
+    inner = [item for item in candidates if not item[0]]
+    pool = inner if inner else candidates
+    out = np.zeros((h, w), dtype=np.uint8)
+    if not pool:
+        return out
+
+    _, _, best_c = max(pool, key=lambda item: item[1])
+    cv2.drawContours(out, [best_c], -1, 255, thickness=cv2.FILLED)
+    # Trim the 2px dilation margin added by edge_closed
+    out = cv2.erode(out, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    return out
+
+
 def _extract_part_mask(
     bgr: np.ndarray,
     polarity: str = "Meta SAM 2.1 (AI Segment Anything)",
@@ -348,6 +394,8 @@ def _extract_part_mask(
                 binary = cv2.resize(binary, (w, h), interpolation=cv2.INTER_NEAREST)
         else:
             binary = np.zeros((h, w), dtype=np.uint8)
+    elif polarity == "Traditional Hybrid (Edge + Contrast + Hole)":
+        binary = _traditional_hybrid_segment(bgr, gray)
     elif polarity == "Smart Foreground (GrabCut)":
         max_side = 420
         scale = min(1.0, max_side / float(max(h, w)))
@@ -406,7 +454,10 @@ def _extract_part_mask(
                     if cv2.contourArea(contours[child]) >= 40:
                         cv2.drawContours(clean, contours, child, 0, thickness=cv2.FILLED)
                     child = hier[child][0]
-                if polarity == "Meta SAM 2.1 (AI Segment Anything)":
+                if polarity in (
+                    "Meta SAM 2.1 (AI Segment Anything)",
+                    "Traditional Hybrid (Edge + Contrast + Hole)",
+                ):
                     clean = _carve_interior_holes(clean, gray)
     return clean, gray
 
@@ -554,15 +605,20 @@ def _fit_mask_to_reference(
                 crop_bc, (nw_c, nh_c), interpolation=cv2.INTER_AREA
             )
 
-    # Fine Affine ECC refinement to compensate for mild phone camera tilt
+    # Fine Affine ECC refinement (2x downscaled for fast convergence over larger shifts/tilt)
     try:
-        ref_f = cv2.GaussianBlur(ref_mask, (15, 15), 0).astype(np.float32) / 255.0
-        cand_f = cv2.GaussianBlur(best_m, (15, 15), 0).astype(np.float32) / 255.0
-        warp = np.eye(2, 3, dtype=np.float32)
-        criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-4)
-        _, warp = cv2.findTransformECC(ref_f, cand_f, warp, cv2.MOTION_AFFINE, criteria)
-        det = float(np.linalg.det(warp[:, :2]))
-        if 0.85 <= det <= 1.18:
+        half_w, half_h = max(1, w_r // 2), max(1, h_r // 2)
+        ref_s = cv2.resize(ref_mask, (half_w, half_h), interpolation=cv2.INTER_NEAREST)
+        cand_s = cv2.resize(best_m, (half_w, half_h), interpolation=cv2.INTER_NEAREST)
+        ref_f = cv2.GaussianBlur(ref_s, (21, 21), 0).astype(np.float32) / 255.0
+        cand_f = cv2.GaussianBlur(cand_s, (21, 21), 0).astype(np.float32) / 255.0
+        warp_s = np.eye(2, 3, dtype=np.float32)
+        criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 150, 1e-4)
+        _, warp_s = cv2.findTransformECC(ref_f, cand_f, warp_s, cv2.MOTION_AFFINE, criteria)
+        det = float(np.linalg.det(warp_s[:, :2]))
+        if 0.80 <= det <= 1.25:
+            warp = warp_s.copy()
+            warp[:, 2] *= 2.0
             ecc_m = cv2.warpAffine(
                 best_m,
                 warp,
@@ -627,26 +683,30 @@ def inspect_photo_against_cad_silhouette(
     missing_clean = cv2.morphologyEx(missing, cv2.MORPH_OPEN, erode_k)
     excess_clean = cv2.morphologyEx(excess, cv2.MORPH_OPEN, erode_k)
 
-    def _find_regions(mask_u8: np.ndarray, label: str) -> List[Dict]:
+    def _find_regions(mask_u8: np.ndarray, label: str) -> Tuple[List[Dict], np.ndarray]:
         cnts, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         out = []
+        kept_mask = np.zeros_like(mask_u8)
         for c in cnts:
             area = cv2.contourArea(c)
             if area >= min_area:
                 x, y, w, h = cv2.boundingRect(c)
                 out.append({"type": label, "bbox": (x, y, w, h), "area_pixels": int(area)})
-        return out
+                cv2.drawContours(kept_mask, [c], -1, 255, thickness=cv2.FILLED)
+        return out, kept_mask
 
-    defects = _find_regions(missing_clean, "MISSING") + _find_regions(excess_clean, "EXCESS")
+    missing_defects, missing_filtered = _find_regions(missing_clean, "MISSING")
+    excess_defects, excess_filtered = _find_regions(excess_clean, "EXCESS")
+    defects = missing_defects + excess_defects
     defects.sort(key=lambda d: d["area_pixels"], reverse=True)
 
     overlay_bgr = aligned_bgr.copy()
-    # Tint missing regions red, excess regions orange, and draw CAD outline in green
-    overlay_bgr[missing_clean > 0] = (
-        0.5 * overlay_bgr[missing_clean > 0] + 0.5 * np.array([0, 0, 235])
+    # Tint only significant (>= min_area) missing/excess regions, then draw CAD outline
+    overlay_bgr[missing_filtered > 0] = (
+        0.5 * overlay_bgr[missing_filtered > 0] + 0.5 * np.array([0, 0, 235])
     ).astype(np.uint8)
-    overlay_bgr[excess_clean > 0] = (
-        0.5 * overlay_bgr[excess_clean > 0] + 0.5 * np.array([0, 165, 255])
+    overlay_bgr[excess_filtered > 0] = (
+        0.5 * overlay_bgr[excess_filtered > 0] + 0.5 * np.array([0, 165, 255])
     ).astype(np.uint8)
 
     cad_cnts, _ = cv2.findContours(ref_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)

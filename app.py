@@ -249,6 +249,7 @@ def render_live_phone_tab():
                 "Background Separation:",
                 [
                     "Meta SAM 2.1 (AI Segment Anything)",
+                    "Traditional Hybrid (Edge + Contrast + Hole)",
                     "Dark part on light background",
                     "Manual Threshold (Dark Part)",
                     "Manual Threshold (Light Part)",
