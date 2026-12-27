@@ -193,14 +193,14 @@ def load_inspector():
 def _cached_step_2d(step_bytes: bytes, file_name: str, view: str, rotation_deg: int):
     """Cache STEP-to-2D projection so UI slider tweaks stay instant."""
     import tempfile
-    from scripts.live_compare import render_step_2d_template
+    from scripts.live_compare import render_step_2d_template_metric
 
     suffix = Path(file_name).suffix or ".stp"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
         tmp.write(step_bytes)
         tmp_path = tmp.name
     try:
-        return render_step_2d_template(tmp_path, view=view, rotation_deg=rotation_deg)
+        return render_step_2d_template_metric(tmp_path, view=view, rotation_deg=rotation_deg)
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
@@ -209,9 +209,25 @@ def _cached_step_2d(step_bytes: bytes, file_name: str, view: str, rotation_deg: 
 def render_live_phone_tab():
     """Live Phone / Browser Camera inspection against a Golden Photo or STEP (.stp) CAD."""
     from scripts.live_compare import (
+        calibrate_from_good_samples,
         inspect_against_golden,
         inspect_photo_against_cad_silhouette,
+        load_calibration,
+        save_calibration,
     )
+
+    saved_cal = load_calibration()
+
+    def _parse_norm_points(text: str, fallback: list) -> list:
+        pts = []
+        for token in text.replace("\n", ";").split(";"):
+            parts = [p.strip() for p in token.split(",") if p.strip()]
+            if len(parts) == 2:
+                try:
+                    pts.append((max(0.0, min(1.0, float(parts[0]))), max(0.0, min(1.0, float(parts[1])))))
+                except ValueError:
+                    pass
+        return pts if pts else fallback
 
     with st.sidebar:
         st.markdown("### 📱 Live Phone Controls")
@@ -259,24 +275,71 @@ def render_live_phone_tab():
                 ],
                 index=0,
             )
-            manual_thresh = 55
+            manual_thresh = int(saved_cal.get("recommended_manual_thresh", 55))
             if polarity.startswith("Manual Threshold"):
                 manual_thresh = st.slider(
                     "Brightness Cutoff (0–255):",
                     min_value=10,
                     max_value=240,
-                    value=55,
+                    value=manual_thresh,
                     step=5,
                     help="Lower = only darker pixels count as part (cuts out shadows/background).",
                 )
+
+            sam_prompt_mode = "Moving Line (Auto Box + Center)"
+            sam_pos_points = None
+            sam_neg_points = None
+            sam_min_conf = 0.50
+            sam_mask_idx = "Auto (Whole Part)"
+            sam_weights_path = None
+            if polarity == "Meta SAM 2.1 (AI Segment Anything)":
+                with st.expander("🎯 SAM Prompt & Mask Calibration", expanded=False):
+                    sam_prompt_mode = st.radio(
+                        "Prompt Mode:",
+                        ["Moving Line (Auto Box + Center)", "Fixed Fixture (Point Prompts)"],
+                        index=0,
+                    )
+                    if sam_prompt_mode == "Fixed Fixture (Point Prompts)":
+                        pos_txt = st.text_input(
+                            "Positive (+) Points (x,y in 0..1):",
+                            value="0.50,0.50",
+                            help="Normalized coordinates inside the part, separated by ';'.",
+                        )
+                        neg_txt = st.text_input(
+                            "Negative (-) Points (x,y in 0..1):",
+                            value="0.05,0.05; 0.95,0.05; 0.05,0.95; 0.95,0.95",
+                            help="Normalized coordinates on background features, separated by ';'.",
+                        )
+                        sam_pos_points = _parse_norm_points(pos_txt, [(0.50, 0.50)])
+                        sam_neg_points = _parse_norm_points(
+                            neg_txt, [(0.05, 0.05), (0.95, 0.05), (0.05, 0.95), (0.95, 0.95)]
+                        )
+                    sam_min_conf = st.slider("Min SAM Confidence:", 0.0, 0.95, 0.50, 0.05)
+                    sam_mask_idx = st.selectbox(
+                        "Mask Hierarchy:",
+                        ["Auto (Whole Part)", "Mask 0", "Mask 1", "Mask 2"],
+                        index=0,
+                    )
+                    peft_path = Path("weights/sam2_part_finetuned.pt")
+                    if peft_path.exists():
+                        if st.checkbox("Use PEFT Fine-Tuned Weights", value=True):
+                            sam_weights_path = str(peft_path)
+
+            a4_rectify = st.checkbox(
+                "📏 A4 Sheet (210×297 mm) Perspective & mm Metrology",
+                value=False,
+                help="Un-warps perspective tilt and measures real mm dimensions when all 4 corners of a white A4 sheet are visible.",
+            )
             detect_holes = st.checkbox(
                 "Detect Holes & Internal Features (Circles / Slots)",
                 value=True,
                 help="Detects fastener holes and internal cutouts inside the part while filtering out ridge glare.",
             )
             outer_only = not detect_holes
-            min_iou_pct = st.slider("Min Shape Match (IoU %):", 60.0, 98.0, 88.0, 1.0)
-            min_area = st.slider("Min Defect Area (px):", 50, 2000, 250, 50)
+            default_iou = float(saved_cal.get("recommended_min_iou_pct", 88.0))
+            default_area = int(saved_cal.get("recommended_min_area", 250))
+            min_iou_pct = st.slider("Min Shape Match (IoU %):", 60.0, 98.0, default_iou, 1.0)
+            min_area = st.slider("Min Defect Area (px):", 50, 2000, default_area, 50)
         else:
             threshold = st.slider(
                 "Sensitivity Threshold:",
@@ -314,6 +377,7 @@ def render_live_phone_tab():
     if ref_mode.startswith("📐"):
         col_ref, col_test = st.columns(2)
         ref_mask = None
+        cad_meta = None
 
         with col_ref:
             st.markdown("#### 1️⃣ Good Reference (.stp CAD)")
@@ -323,12 +387,12 @@ def render_live_phone_tab():
                 key="live_step_ref",
             )
             if step_file is not None:
-                preview_rgb, ref_mask = _cached_step_2d(
+                preview_rgb, ref_mask, cad_meta = _cached_step_2d(
                     step_file.getvalue(), step_file.name, cad_view, cad_rot
                 )
                 st.image(
                     preview_rgb,
-                    caption=f"CAD 2D Silhouette ({cad_view}, {cad_rot}°)",
+                    caption=f"CAD 2D Silhouette ({cad_view}, {cad_rot}° · {cad_meta['cad_width_mm']}×{cad_meta['cad_height_mm']} mm)",
                     width="stretch",
                 )
             else:
@@ -349,6 +413,54 @@ def render_live_phone_tab():
             if test_img is not None:
                 st.image(test_img, caption="Captured Test Sample", width="stretch")
 
+        if ref_mask is not None:
+            with st.expander("🎛️ Traditional & Threshold Auto-Calibration (From Good Photos)", expanded=False):
+                cal_files = st.file_uploader(
+                    "Upload 3–10 Known-Good Photos to Calibrate Thresholds:",
+                    type=["jpg", "jpeg", "png", "webp", "bmp"],
+                    accept_multiple_files=True,
+                    key="live_cal_files",
+                )
+                if cal_files and st.button("⚡ Run Calibration & Save"):
+                    good_imgs = [Image.open(f).convert("RGB") for f in cal_files]
+                    with st.spinner(f"Calibrating on {len(good_imgs)} good sample(s)..."):
+                        cal_res = calibrate_from_good_samples(
+                            ref_mask=ref_mask,
+                            good_images=good_imgs,
+                            polarity=polarity,
+                            outer_only=outer_only,
+                            sam_prompt_mode=sam_prompt_mode,
+                            sam_pos_points=sam_pos_points,
+                            sam_neg_points=sam_neg_points,
+                            sam_min_conf=sam_min_conf,
+                            sam_mask_idx=sam_mask_idx,
+                            sam_weights_path=sam_weights_path,
+                        )
+                        save_calibration(cal_res)
+                    st.success(
+                        f"Saved calibration! IoUs: {cal_res['good_ious']} → "
+                        f"Recommended Min IoU: **{cal_res['recommended_min_iou_pct']}%**, "
+                        f"Min Area: **{cal_res['recommended_min_area']} px**, "
+                        f"Brightness Cutoff: **{cal_res['recommended_manual_thresh']}**"
+                    )
+
+        with st.expander("🧪 PEFT SAM 2.1 Mask-Decoder Fine-Tuning (Optional)", expanded=False):
+            peft_dir = st.text_input(
+                "Labeled Dataset Folder (containing images/ and masks/):",
+                value="datasets/my_part",
+                key="peft_data_dir",
+            )
+            peft_epochs = st.slider("PEFT Epochs:", 5, 50, 25, 5, key="peft_epochs")
+            if st.button("🚀 Train SAM 2.1 Mask Decoder (PEFT)", key="run_peft_btn"):
+                from scripts.finetune_sam2_peft import train_peft_mask_decoder
+
+                with st.spinner("Fine-tuning SAM 2.1 mask decoder (encoder frozen)..."):
+                    try:
+                        train_peft_mask_decoder(data_dir=peft_dir, epochs=peft_epochs)
+                        st.success("Saved fine-tuned weights to `weights/sam2_part_finetuned.pt`!")
+                    except Exception as exc:
+                        st.error(f"PEFT training failed: {exc}")
+
         if ref_mask is None or test_img is None:
             return
 
@@ -361,7 +473,31 @@ def render_live_phone_tab():
                 polarity=polarity,
                 manual_thresh=manual_thresh,
                 outer_only=outer_only,
+                sam_prompt_mode=sam_prompt_mode,
+                sam_pos_points=sam_pos_points,
+                sam_neg_points=sam_neg_points,
+                sam_min_conf=sam_min_conf,
+                sam_mask_idx=sam_mask_idx,
+                sam_weights_path=sam_weights_path,
+                a4_rectify=a4_rectify,
+                cad_meta=cad_meta,
             )
+
+        if a4_rectify and not res.get("a4_found", False):
+            st.warning("A4 sheet corners not detected—ensure all 4 corners of the white A4 paper are visible for exact mm scaling.")
+
+        m_mm = res.get("metrics_mm", {})
+        if m_mm:
+            mm_cols = st.columns(4)
+            with mm_cols[0]:
+                st.metric("CAD Envelope (mm)", f"{m_mm['cad_length_mm']} × {m_mm['cad_width_mm']}")
+            with mm_cols[1]:
+                s_val = f"{m_mm['sample_length_mm']} × {m_mm['sample_width_mm']}" if res.get("a4_found") else "Needs A4 Corners"
+                st.metric("Sample Envelope (mm)", s_val)
+            with mm_cols[2]:
+                st.metric("Mean Edge Dev", f"{m_mm['mean_edge_dev_mm']} mm")
+            with mm_cols[3]:
+                st.metric("98% Max Edge Dev", f"{m_mm['max_edge_dev_mm']} mm")
 
         if res["is_fail"]:
             st.markdown(f"""
