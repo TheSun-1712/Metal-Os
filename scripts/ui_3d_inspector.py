@@ -136,6 +136,24 @@ def render_3d_inspection_tab():
         else:
             # Metrology Settings
             st.markdown("### ⚙️ Inspection Configuration")
+            ref_mode_3d = st.radio(
+                "Reference CAD Authority:",
+                ["📐 Default (0101BA302380N_010 XYZ.stp)", "📤 Upload Custom Reference CAD"],
+                index=0,
+            )
+            custom_ref_path = None
+            if ref_mode_3d == "📤 Upload Custom Reference CAD":
+                uploaded_ref_3d = st.file_uploader(
+                    "Upload Reference CAD (STEP, STL, PLY, OBJ):",
+                    type=["stp", "step", "stl", "ply", "obj"],
+                    key="ref_3d_uploader",
+                )
+                if uploaded_ref_3d is not None:
+                    ref_suffix = Path(uploaded_ref_3d.name).suffix
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=ref_suffix) as tmp_rf:
+                        tmp_rf.write(uploaded_ref_3d.read())
+                        custom_ref_path = tmp_rf.name
+
             mode_choice = st.radio(
                 "Select Inspected Part:",
                 ["🧪 Benchmark Test Presets", "📤 Upload Custom 3D Part"],
@@ -376,9 +394,13 @@ def render_3d_inspection_tab():
     """, unsafe_allow_html=True)
 
     # Load Nominal Reference Points & Inspected Test Part
-    ref_step_path = "0101BA302380N_010 XYZ.stp"
+    ref_step_path = custom_ref_path if custom_ref_path else "0101BA302380N_010 XYZ.stp"
     with st.spinner("⚡ Loading nominal CAD reference and test models..."):
-        ref_geo = load_cached_ref_points(num_samples=35000)
+        ref_geo = (
+            load_3d_model(ref_step_path, num_samples=35000)
+            if custom_ref_path
+            else load_cached_ref_points(num_samples=35000)
+        )
         test_geo = load_3d_model(test_file_path, num_samples=35000)
 
     # 6-DoF Alignment

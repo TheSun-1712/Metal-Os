@@ -4,10 +4,43 @@ Compares a live captured test image against a captured "Golden" (good) reference
 photo of any physical part without requiring pre-trained .ckpt weights.
 """
 
-from typing import Dict, List, Tuple
+import json
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 from PIL import Image
+
+_SAM2_CACHE: Dict[str, object] = {}
+CALIBRATION_PATH = Path(__file__).resolve().parent.parent / "weights" / "live_calibration.json"
+
+
+def _get_sam2_model(weights_path: Optional[str] = None):
+    """Lazy-load and cache Meta SAM 2.1 model (base or PEFT fine-tuned)."""
+    default_path = Path(__file__).resolve().parent.parent / "weights" / "sam2.1_t.pt"
+    resolved = str(Path(weights_path)) if weights_path else str(default_path)
+    if resolved not in _SAM2_CACHE:
+        from ultralytics import SAM
+
+        _SAM2_CACHE[resolved] = SAM(resolved)
+    return _SAM2_CACHE[resolved]
+
+
+def load_calibration() -> Dict:
+    """Load saved live calibration profile if present."""
+    if CALIBRATION_PATH.exists():
+        try:
+            return json.loads(CALIBRATION_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def save_calibration(data: Dict) -> Path:
+    """Persist calibrated SAM / Traditional parameters to weights/live_calibration.json."""
+    CALIBRATION_PATH.parent.mkdir(parents=True, exist_ok=True)
+    CALIBRATION_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return CALIBRATION_PATH
 
 
 def _align_to_reference(ref_bgr: np.ndarray, test_bgr: np.ndarray) -> Tuple[np.ndarray, bool]:
@@ -149,13 +182,13 @@ def inspect_against_golden(
     }
 
 
-def render_step_2d_template(
+def render_step_2d_template_metric(
     step_path: str,
     view: str = "Auto-Flat (Main Face)",
     rotation_deg: int = 0,
     img_size: int = 800,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Project a .stp CAD mesh onto an orthographic 2D silhouette mask & preview."""
+) -> Tuple[np.ndarray, np.ndarray, Dict]:
+    """Project a .stp CAD mesh onto an orthographic 2D silhouette mask, preview, and mm scale metadata."""
     from scripts.geometry_3d.step_loader import tessellate_step_to_mesh
 
     mesh = tessellate_step_to_mesh(step_path)
@@ -196,7 +229,9 @@ def render_step_2d_template(
 
     uv_min = uv.min(axis=0)
     uv_max = uv.max(axis=0)
-    span = max(uv_max[0] - uv_min[0], uv_max[1] - uv_min[1], 1e-6)
+    cad_w_mm = float(uv_max[0] - uv_min[0])
+    cad_h_mm = float(uv_max[1] - uv_min[1])
+    span = max(cad_w_mm, cad_h_mm, 1e-6)
 
     margin = int(img_size * 0.12)
     usable = img_size - 2 * margin
@@ -221,20 +256,280 @@ def render_step_2d_template(
     preview[mask > 0] = (56, 189, 248)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cv2.drawContours(preview, contours, -1, (224, 242, 254), 2)
+    meta = {
+        "cad_width_mm": round(cad_w_mm, 2),
+        "cad_height_mm": round(cad_h_mm, 2),
+        "mm_per_px": float(1.0 / scale),
+    }
+    return preview, mask, meta
+
+
+def render_step_2d_template(
+    step_path: str,
+    view: str = "Auto-Flat (Main Face)",
+    rotation_deg: int = 0,
+    img_size: int = 800,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Backward-compatible wrapper returning (preview, mask) without metadata."""
+    preview, mask, _ = render_step_2d_template_metric(
+        step_path, view=view, rotation_deg=rotation_deg, img_size=img_size
+    )
     return preview, mask
+
+
+def _order_quad_corners(pts: np.ndarray) -> np.ndarray:
+    """Order 4 corner points as [top-left, top-right, bottom-right, bottom-left]."""
+    rect = np.zeros((4, 2), dtype=np.float32)
+    s = pts.sum(axis=1)
+    diff = np.diff(pts, axis=1).ravel()
+    rect[0] = pts[np.argmin(s)]
+    rect[2] = pts[np.argmax(s)]
+    rect[1] = pts[np.argmin(diff)]
+    rect[3] = pts[np.argmax(diff)]
+    return rect
+
+
+def rectify_a4_paper(bgr: np.ndarray, px_per_mm: float = 4.0) -> Tuple[np.ndarray, bool, float]:
+    """Detect a white A4 sheet (210x297 mm) and perspective-warp to orthographic top-down view."""
+    h, w = bgr.shape[:2]
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    _, bright = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    bright = cv2.morphologyEx(
+        bright, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
+    )
+
+    cnts, _ = cv2.findContours(bright, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    img_area = float(h * w)
+    for c in sorted(cnts, key=cv2.contourArea, reverse=True):
+        area = cv2.contourArea(c)
+        if area < 0.20 * img_area:
+            break
+        peri = cv2.arcLength(c, True)
+        approx = cv2.approxPolyDP(c, 0.03 * peri, True)
+        if len(approx) == 4 and cv2.isContourConvex(approx):
+            src = _order_quad_corners(approx.reshape(4, 2).astype(np.float32))
+            w_top = float(np.linalg.norm(src[1] - src[0]))
+            h_left = float(np.linalg.norm(src[3] - src[0]))
+            if w_top > h_left:
+                out_w_mm, out_h_mm = 297.0, 210.0
+            else:
+                out_w_mm, out_h_mm = 210.0, 297.0
+            dst_w = int(round(out_w_mm * px_per_mm))
+            dst_h = int(round(out_h_mm * px_per_mm))
+            dst = np.array(
+                [[0, 0], [dst_w - 1, 0], [dst_w - 1, dst_h - 1], [0, dst_h - 1]],
+                dtype=np.float32,
+            )
+            M = cv2.getPerspectiveTransform(src, dst)
+            warped = cv2.warpPerspective(bgr, M, (dst_w, dst_h), flags=cv2.INTER_LINEAR)
+            return warped, True, 1.0 / px_per_mm
+
+    return bgr, False, 0.0
+
+
+def _carve_interior_holes(binary: np.ndarray, gray: np.ndarray) -> np.ndarray:
+    """Detect compact interior holes (circles/slots) inside a solid part mask, ignoring glare streaks."""
+    part_area = float((binary > 0).sum())
+    if part_area < 500:
+        return binary
+
+    inner = cv2.erode(binary, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+    vals = gray[inner > 0]
+    if len(vals) < 100:
+        return binary
+
+    med = float(np.median(vals))
+    mad = float(np.median(np.abs(vals - med)))
+    thresh = max(32.0, 6.0 * mad)
+    hole_cand = (np.abs(gray.astype(np.float32) - med) > thresh).astype(np.uint8) * 255
+    hole_cand = cv2.bitwise_and(hole_cand, inner)
+
+    # Estimate surrounding background brightness so glossy metal glare isn't mistaken for a see-through hole
+    ring = cv2.dilate(binary, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (35, 35)))
+    bg_ring = cv2.bitwise_and(ring, cv2.bitwise_not(binary))
+    bg_vals = gray[bg_ring > 0]
+    bg_med = float(np.median(bg_vals)) if len(bg_vals) > 50 else None
+
+    k_small = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    hole_cand = cv2.morphologyEx(hole_cand, cv2.MORPH_OPEN, k_small)
+    hole_cand = cv2.morphologyEx(hole_cand, cv2.MORPH_CLOSE, k_small)
+
+    cnts, _ = cv2.findContours(hole_cand, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    out = binary.copy()
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if area < 60 or area > 0.08 * part_area:
+            continue
+        _, _, bw, bh = cv2.boundingRect(c)
+        aspect = max(bw, bh) / max(1.0, float(min(bw, bh)))
+        if aspect > 2.4:
+            continue
+        if bg_med is not None and abs(bg_med - med) > 40.0:
+            c_mask = np.zeros_like(gray)
+            cv2.drawContours(c_mask, [c], -1, 255, thickness=cv2.FILLED)
+            c_mean = float(gray[c_mask > 0].mean())
+            if abs(c_mean - bg_med) >= abs(c_mean - med):
+                continue
+        cv2.drawContours(out, [c], -1, 0, thickness=cv2.FILLED)
+    return out
+
+
+def _traditional_hybrid_segment(bgr: np.ndarray, gray: np.ndarray) -> np.ndarray:
+    """Pure OpenCV segmentation combining dual-polarity Otsu, edge closure, and centrality."""
+    h, w = bgr.shape[:2]
+    img_area = float(h * w)
+    cx_img, cy_img = w / 2.0, h / 2.0
+
+    # Smooth texture noise while preserving sharp part edges
+    smooth = cv2.bilateralFilter(gray, 7, 50, 50)
+    edges = cv2.Canny(smooth, 35, 110)
+    edge_closed = cv2.dilate(edges, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+
+    candidates = []
+    for th_flag in (cv2.THRESH_BINARY_INV, cv2.THRESH_BINARY):
+        _, th = cv2.threshold(smooth, 0, 255, th_flag + cv2.THRESH_OTSU)
+        # Bridge edge breaks (e.g., glossy ridge highlights) along the part perimeter
+        fused = cv2.bitwise_or(th, edge_closed)
+        fused = cv2.morphologyEx(
+            fused, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+        )
+        fused = cv2.morphologyEx(
+            fused, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+        )
+        cnts, _ = cv2.findContours(fused, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        for c in cnts:
+            area = cv2.contourArea(c)
+            if not (0.01 * img_area < area < 0.45 * img_area):
+                continue
+            x, y, bw, bh = cv2.boundingRect(c)
+            touches_edge = (x <= 4 or y <= 4 or (x + bw) >= (w - 4) or (y + bh) >= (h - 4))
+            dist_center = ((x + bw / 2.0 - cx_img) ** 2 + (y + bh / 2.0 - cy_img) ** 2) ** 0.5
+            score = area / (1.0 + 2.0 * dist_center / max(w, h))
+            candidates.append((touches_edge, score, c))
+
+    inner = [item for item in candidates if not item[0]]
+    pool = inner if inner else candidates
+    out = np.zeros((h, w), dtype=np.uint8)
+    if not pool:
+        return out
+
+    _, _, best_c = max(pool, key=lambda item: item[1])
+    cv2.drawContours(out, [best_c], -1, 255, thickness=cv2.FILLED)
+    # Trim the 2px dilation margin added by edge_closed
+    out = cv2.erode(out, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+    return out
 
 
 def _extract_part_mask(
     bgr: np.ndarray,
-    polarity: str = "Smart Foreground (GrabCut)",
+    polarity: str = "Meta SAM 2.1 (AI Segment Anything)",
     manual_thresh: int = 55,
     outer_only: bool = False,
+    sam_prompt_mode: str = "Moving Line (Auto Box + Center)",
+    sam_pos_points: Optional[List[Tuple[float, float]]] = None,
+    sam_neg_points: Optional[List[Tuple[float, float]]] = None,
+    sam_min_conf: float = 0.50,
+    sam_mask_idx: str = "Auto (Whole Part)",
+    sam_weights_path: Optional[str] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Segment the primary physical part silhouette from the background."""
     h, w = bgr.shape[:2]
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
 
-    if polarity == "Smart Foreground (GrabCut)":
+    if polarity == "Meta SAM 2.1 (AI Segment Anything)":
+        model = _get_sam2_model(sam_weights_path)
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        img_area = float(h * w)
+
+        if sam_prompt_mode == "Fixed Fixture (Point Prompts)":
+            pos_norm = sam_pos_points or [(0.50, 0.50)]
+            neg_norm = sam_neg_points or [(0.05, 0.05), (0.95, 0.05), (0.05, 0.95), (0.95, 0.95)]
+            pts = [[int(nx * w), int(ny * h)] for nx, ny in pos_norm] + [
+                [int(nx * w), int(ny * h)] for nx, ny in neg_norm
+            ]
+            lbls = [1] * len(pos_norm) + [0] * len(neg_norm)
+            res = model(rgb, points=pts, labels=lbls, verbose=False)
+        else:
+            blur = cv2.GaussianBlur(gray, (5, 5), 0)
+            cx_img, cy_img = w / 2.0, h / 2.0
+            inner_candidates = []
+            edge_candidates = []
+            for th_flag in (cv2.THRESH_BINARY_INV, cv2.THRESH_BINARY):
+                _, rough = cv2.threshold(blur, 0, 255, th_flag + cv2.THRESH_OTSU)
+                cnts_r, _ = cv2.findContours(rough, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+                for c in cnts_r:
+                    area = cv2.contourArea(c)
+                    if not (0.01 * img_area < area < 0.45 * img_area):
+                        continue
+                    x, y, bw, bh = cv2.boundingRect(c)
+                    touches_edge = (x <= 4 or y <= 4 or (x + bw) >= (w - 4) or (y + bh) >= (h - 4))
+                    dist_center = ((x + bw / 2.0 - cx_img) ** 2 + (y + bh / 2.0 - cy_img) ** 2) ** 0.5
+                    score = area / (1.0 + 2.0 * dist_center / max(w, h))
+                    item = (score, c, x, y, bw, bh)
+                    if touches_edge:
+                        edge_candidates.append(item)
+                    else:
+                        inner_candidates.append(item)
+
+            candidates = inner_candidates if inner_candidates else edge_candidates
+            if candidates:
+                _, best_c, x, y, bw, bh = max(candidates, key=lambda item: item[0])
+                pad = 15
+                x0, y0 = max(0, x - pad), max(0, y - pad)
+                x1, y1 = min(w, x + bw + pad), min(h, y + bh + pad)
+                box = [x0, y0, x1, y1]
+                M = cv2.moments(best_c)
+                if M["m00"] > 0:
+                    px, py = int(M["m10"] / M["m00"]), int(M["m01"] / M["m00"])
+                else:
+                    px, py = x + bw // 2, y + bh // 2
+                neg_pts = [
+                    [max(2, x0 - 8), max(2, y0 - 8)],
+                    [min(w - 3, x1 + 8), max(2, y0 - 8)],
+                    [max(2, x0 - 8), min(h - 3, y1 + 8)],
+                    [min(w - 3, x1 + 8), min(h - 3, y1 + 8)],
+                ]
+                res = model(
+                    rgb,
+                    bboxes=[box],
+                    points=[[px, py]] + neg_pts,
+                    labels=[1, 0, 0, 0, 0],
+                    verbose=False,
+                )
+            else:
+                box = [int(w * 0.08), int(h * 0.08), int(w * 0.92), int(h * 0.92)]
+                res = model(rgb, bboxes=[box], verbose=False)
+
+        if res and res[0].masks is not None and len(res[0].masks.data) > 0:
+            masks = res[0].masks.data.cpu().numpy()
+            confs = (
+                res[0].boxes.conf.cpu().numpy()
+                if res[0].boxes is not None and res[0].boxes.conf is not None
+                else np.ones(len(masks), dtype=np.float32)
+            )
+            # Filter by confidence & part-hierarchy area (1%..60% of frame)
+            indexed = list(enumerate(masks))
+            if sam_mask_idx.startswith("Mask "):
+                req_idx = int(sam_mask_idx.split()[-1])
+                chosen = masks[req_idx] if req_idx < len(masks) else masks[0]
+            else:
+                confident = [
+                    (i, m) for i, m in indexed
+                    if float(confs[i]) >= sam_min_conf and (0.01 * img_area < m.sum() < 0.60 * img_area)
+                ]
+                if not confident:
+                    confident = [(i, m) for i, m in indexed if m.sum() < 0.60 * img_area]
+                pool = confident if confident else indexed
+                _, chosen = max(pool, key=lambda item: float(item[1].sum()))
+            binary = (chosen > 0.5).astype(np.uint8) * 255
+            if binary.shape[:2] != (h, w):
+                binary = cv2.resize(binary, (w, h), interpolation=cv2.INTER_NEAREST)
+        else:
+            binary = np.zeros((h, w), dtype=np.uint8)
+    elif polarity == "Traditional Hybrid (Edge + Contrast + Hole)":
+        binary = _traditional_hybrid_segment(bgr, gray)
+    elif polarity == "Smart Foreground (GrabCut)":
         max_side = 420
         scale = min(1.0, max_side / float(max(h, w)))
         small = cv2.resize(bgr, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
@@ -292,6 +587,11 @@ def _extract_part_mask(
                     if cv2.contourArea(contours[child]) >= 40:
                         cv2.drawContours(clean, contours, child, 0, thickness=cv2.FILLED)
                     child = hier[child][0]
+                if polarity in (
+                    "Meta SAM 2.1 (AI Segment Anything)",
+                    "Traditional Hybrid (Edge + Contrast + Hole)",
+                ):
+                    clean = _carve_interior_holes(clean, gray)
     return clean, gray
 
 
@@ -438,7 +738,92 @@ def _fit_mask_to_reference(
                 crop_bc, (nw_c, nh_c), interpolation=cv2.INTER_AREA
             )
 
+    # Fine Affine ECC refinement (2x downscaled for fast convergence over larger shifts/tilt)
+    try:
+        half_w, half_h = max(1, w_r // 2), max(1, h_r // 2)
+        ref_s = cv2.resize(ref_mask, (half_w, half_h), interpolation=cv2.INTER_NEAREST)
+        cand_s = cv2.resize(best_m, (half_w, half_h), interpolation=cv2.INTER_NEAREST)
+        ref_f = cv2.GaussianBlur(ref_s, (21, 21), 0).astype(np.float32) / 255.0
+        cand_f = cv2.GaussianBlur(cand_s, (21, 21), 0).astype(np.float32) / 255.0
+        warp_s = np.eye(2, 3, dtype=np.float32)
+        criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 150, 1e-4)
+        _, warp_s = cv2.findTransformECC(ref_f, cand_f, warp_s, cv2.MOTION_AFFINE, criteria)
+        det = float(np.linalg.det(warp_s[:, :2]))
+        if 0.80 <= det <= 1.25:
+            warp = warp_s.copy()
+            warp[:, 2] *= 2.0
+            ecc_m = cv2.warpAffine(
+                best_m,
+                warp,
+                (w_r, h_r),
+                flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP,
+                borderValue=0,
+            )
+            ecc_b = cv2.warpAffine(
+                best_b,
+                warp,
+                (w_r, h_r),
+                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                borderValue=(18, 18, 18),
+            )
+            inter_e = np.logical_and(ecc_m > 0, ref_mask > 0).sum()
+            union_e = np.logical_or(ecc_m > 0, ref_mask > 0).sum()
+            iou_e = float(inter_e) / max(1, int(union_e))
+            inter_b = np.logical_and(best_m > 0, ref_mask > 0).sum()
+            union_b = np.logical_or(best_m > 0, ref_mask > 0).sum()
+            iou_b = float(inter_b) / max(1, int(union_b))
+            if iou_e > iou_b:
+                best_m, best_b = ecc_m, ecc_b
+    except cv2.error:
+        pass
+
     return best_m, best_b
+
+
+def _compute_2d_metric_stats(
+    ref_mask: np.ndarray,
+    raw_mask: np.ndarray,
+    aligned_mask: np.ndarray,
+    cad_meta: Optional[Dict],
+    a4_mm_per_px: float,
+) -> Dict:
+    """Compute real-world millimeter dimensions and contour deviation metrics."""
+    cad_mm_per_px = float(cad_meta.get("mm_per_px", 0.0)) if cad_meta else 0.0
+
+    # Edge-to-edge distance in CAD pixel space -> mm
+    ref_edges = cv2.Canny(ref_mask, 50, 150)
+    test_edges = cv2.Canny(aligned_mask, 50, 150)
+    inv_ref_edges = np.where(ref_edges > 0, 0, 255).astype(np.uint8)
+    dist_map = cv2.distanceTransform(inv_ref_edges, cv2.DIST_L2, 3)
+    edge_dists_px = dist_map[test_edges > 0]
+    if len(edge_dists_px) > 0 and cad_mm_per_px > 0:
+        max_edge_dev_mm = float(np.percentile(edge_dists_px, 98)) * cad_mm_per_px
+        mean_edge_dev_mm = float(edge_dists_px.mean()) * cad_mm_per_px
+    else:
+        max_edge_dev_mm, mean_edge_dev_mm = 0.0, 0.0
+
+    # Sample length & width in mm if A4 scale is available
+    sample_len_mm = 0.0
+    sample_wid_mm = 0.0
+    if a4_mm_per_px > 0:
+        cnts, _ = cv2.findContours(raw_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if cnts:
+            largest = max(cnts, key=cv2.contourArea)
+            (_, (bw, bh), _) = cv2.minAreaRect(largest)
+            sample_len_mm = max(bw, bh) * a4_mm_per_px
+            sample_wid_mm = min(bw, bh) * a4_mm_per_px
+
+    cad_len_mm = max(cad_meta.get("cad_width_mm", 0.0), cad_meta.get("cad_height_mm", 0.0)) if cad_meta else 0.0
+    cad_wid_mm = min(cad_meta.get("cad_width_mm", 0.0), cad_meta.get("cad_height_mm", 0.0)) if cad_meta else 0.0
+
+    return {
+        "cad_length_mm": round(cad_len_mm, 2),
+        "cad_width_mm": round(cad_wid_mm, 2),
+        "sample_length_mm": round(sample_len_mm, 2),
+        "sample_width_mm": round(sample_wid_mm, 2),
+        "max_edge_dev_mm": round(max_edge_dev_mm, 2),
+        "mean_edge_dev_mm": round(mean_edge_dev_mm, 2),
+    }
 
 
 def inspect_photo_against_cad_silhouette(
@@ -446,14 +831,36 @@ def inspect_photo_against_cad_silhouette(
     test_image: Image.Image,
     min_iou_pct: float = 88.0,
     min_area: int = 250,
-    polarity: str = "Smart Foreground (GrabCut)",
+    polarity: str = "Meta SAM 2.1 (AI Segment Anything)",
     manual_thresh: int = 55,
     outer_only: bool = True,
+    sam_prompt_mode: str = "Moving Line (Auto Box + Center)",
+    sam_pos_points: Optional[List[Tuple[float, float]]] = None,
+    sam_neg_points: Optional[List[Tuple[float, float]]] = None,
+    sam_min_conf: float = 0.50,
+    sam_mask_idx: str = "Auto (Whole Part)",
+    sam_weights_path: Optional[str] = None,
+    a4_rectify: bool = False,
+    cad_meta: Optional[Dict] = None,
 ) -> Dict:
     """Compare a 2D phone photo's part silhouette against a .stp CAD 2D projection."""
     test_bgr = cv2.cvtColor(np.array(test_image.convert("RGB")), cv2.COLOR_RGB2BGR)
+    a4_found = False
+    a4_mm_per_px = 0.0
+    if a4_rectify:
+        test_bgr, a4_found, a4_mm_per_px = rectify_a4_paper(test_bgr)
+
     raw_mask, _ = _extract_part_mask(
-        test_bgr, polarity=polarity, manual_thresh=manual_thresh, outer_only=outer_only
+        test_bgr,
+        polarity=polarity,
+        manual_thresh=manual_thresh,
+        outer_only=outer_only,
+        sam_prompt_mode=sam_prompt_mode,
+        sam_pos_points=sam_pos_points,
+        sam_neg_points=sam_neg_points,
+        sam_min_conf=sam_min_conf,
+        sam_mask_idx=sam_mask_idx,
+        sam_weights_path=sam_weights_path,
     )
     ref_cmp = ref_mask.copy()
     if outer_only:
@@ -477,26 +884,30 @@ def inspect_photo_against_cad_silhouette(
     missing_clean = cv2.morphologyEx(missing, cv2.MORPH_OPEN, erode_k)
     excess_clean = cv2.morphologyEx(excess, cv2.MORPH_OPEN, erode_k)
 
-    def _find_regions(mask_u8: np.ndarray, label: str) -> List[Dict]:
+    def _find_regions(mask_u8: np.ndarray, label: str) -> Tuple[List[Dict], np.ndarray]:
         cnts, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         out = []
+        kept_mask = np.zeros_like(mask_u8)
         for c in cnts:
             area = cv2.contourArea(c)
             if area >= min_area:
                 x, y, w, h = cv2.boundingRect(c)
                 out.append({"type": label, "bbox": (x, y, w, h), "area_pixels": int(area)})
-        return out
+                cv2.drawContours(kept_mask, [c], -1, 255, thickness=cv2.FILLED)
+        return out, kept_mask
 
-    defects = _find_regions(missing_clean, "MISSING") + _find_regions(excess_clean, "EXCESS")
+    missing_defects, missing_filtered = _find_regions(missing_clean, "MISSING")
+    excess_defects, excess_filtered = _find_regions(excess_clean, "EXCESS")
+    defects = missing_defects + excess_defects
     defects.sort(key=lambda d: d["area_pixels"], reverse=True)
 
     overlay_bgr = aligned_bgr.copy()
-    # Tint missing regions red, excess regions orange, and draw CAD outline in green
-    overlay_bgr[missing_clean > 0] = (
-        0.5 * overlay_bgr[missing_clean > 0] + 0.5 * np.array([0, 0, 235])
+    # Tint only significant (>= min_area) missing/excess regions, then draw CAD outline
+    overlay_bgr[missing_filtered > 0] = (
+        0.5 * overlay_bgr[missing_filtered > 0] + 0.5 * np.array([0, 0, 235])
     ).astype(np.uint8)
-    overlay_bgr[excess_clean > 0] = (
-        0.5 * overlay_bgr[excess_clean > 0] + 0.5 * np.array([0, 165, 255])
+    overlay_bgr[excess_filtered > 0] = (
+        0.5 * overlay_bgr[excess_filtered > 0] + 0.5 * np.array([0, 165, 255])
     ).astype(np.uint8)
 
     cad_cnts, _ = cv2.findContours(ref_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -517,6 +928,15 @@ def inspect_photo_against_cad_silhouette(
             cv2.LINE_AA,
         )
 
+    def _count_holes(mask_u8: np.ndarray) -> int:
+        cnts, h_arr = cv2.findContours(mask_u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        if h_arr is None:
+            return 0
+        return sum(1 for i, c in enumerate(cnts) if h_arr[0][i][3] != -1 and cv2.contourArea(c) >= 40)
+
+    metrics_mm = _compute_2d_metric_stats(
+        ref_cmp, raw_mask, aligned_mask, cad_meta=cad_meta, a4_mm_per_px=a4_mm_per_px
+    )
     is_fail = (iou_pct < min_iou_pct) or (len(defects) > 0)
     return {
         "verdict": "FAIL" if is_fail else "PASS",
@@ -524,6 +944,71 @@ def inspect_photo_against_cad_silhouette(
         "iou_pct": iou_pct,
         "defect_count": len(defects),
         "defects": defects,
+        "cad_holes": _count_holes(ref_cmp),
+        "sample_holes": _count_holes(aligned_mask),
+        "a4_found": a4_found,
+        "metrics_mm": metrics_mm,
         "overlay_rgb": cv2.cvtColor(overlay_bgr, cv2.COLOR_BGR2RGB),
         "extracted_mask_rgb": cv2.cvtColor(raw_mask, cv2.COLOR_GRAY2RGB),
+    }
+
+
+def calibrate_from_good_samples(
+    ref_mask: np.ndarray,
+    good_images: List[Image.Image],
+    polarity: str = "Traditional Hybrid (Edge + Contrast + Hole)",
+    outer_only: bool = False,
+    sam_prompt_mode: str = "Moving Line (Auto Box + Center)",
+    sam_pos_points: Optional[List[Tuple[float, float]]] = None,
+    sam_neg_points: Optional[List[Tuple[float, float]]] = None,
+    sam_min_conf: float = 0.50,
+    sam_mask_idx: str = "Auto (Whole Part)",
+    sam_weights_path: Optional[str] = None,
+) -> Dict:
+    """Auto-calibrate IoU, min defect area, and brightness cutoff from 1+ known-good photos."""
+    ious: List[float] = []
+    max_slivers: List[int] = []
+    mid_cutoffs: List[int] = []
+
+    for img in good_images:
+        res = inspect_photo_against_cad_silhouette(
+            ref_mask=ref_mask,
+            test_image=img,
+            min_iou_pct=0.0,
+            min_area=40,
+            polarity=polarity,
+            outer_only=outer_only,
+            sam_prompt_mode=sam_prompt_mode,
+            sam_pos_points=sam_pos_points,
+            sam_neg_points=sam_neg_points,
+            sam_min_conf=sam_min_conf,
+            sam_mask_idx=sam_mask_idx,
+            sam_weights_path=sam_weights_path,
+        )
+        ious.append(float(res["iou_pct"]))
+        max_sliver = max((d["area_pixels"] for d in res["defects"]), default=0)
+        max_slivers.append(max_sliver)
+
+        # Estimate midpoint between part median and background median for manual threshold calibration
+        bgr = cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2BGR)
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        m = cv2.cvtColor(res["extracted_mask_rgb"], cv2.COLOR_RGB2GRAY) > 0
+        if m.sum() > 50 and (~m).sum() > 50:
+            fg_med = float(np.median(gray[m]))
+            bg_med = float(np.median(gray[~m]))
+            mid_cutoffs.append(int(round(0.5 * (fg_med + bg_med))))
+
+    worst_iou = min(ious) if ious else 88.0
+    rec_iou = float(np.clip(round(worst_iou - 3.5, 1), 65.0, 96.0))
+    worst_sliver = max(max_slivers) if max_slivers else 300
+    rec_area = int(np.clip(round((worst_sliver * 1.25) / 50.0) * 50, 100, 2000))
+    rec_thresh = int(np.median(mid_cutoffs)) if mid_cutoffs else 55
+
+    return {
+        "num_samples": len(good_images),
+        "good_ious": [round(x, 1) for x in ious],
+        "max_noise_slivers_px": max_slivers,
+        "recommended_min_iou_pct": rec_iou,
+        "recommended_min_area": rec_area,
+        "recommended_manual_thresh": rec_thresh,
     }
